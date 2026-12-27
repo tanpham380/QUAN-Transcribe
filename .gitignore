@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+hf-home/
+cache/
+
+# Vendored model weights. Fetch them with scripts/fetch_punctuator.py; they are
+# 116 MB (int8) and belong in the Docker image or a release asset, not in git.
+models/
+
+# Audio fixtures written by scripts/make_sample_audio.py
+*.wav
+!tests/**/*.wav
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store

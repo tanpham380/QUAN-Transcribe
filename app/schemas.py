@@ -1,0 +1,272 @@
+"""OpenAI-compatible request parsing.
+
+``/v1/audio/transcriptions`` is ``multipart/form-data``, so there is no Pydantic
+model to declare. These helpers read and validate that form the way OpenAI's
+server does and raise errors that render into OpenAI's error envelope.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from .config import ResponseFormat, normalize_language
+
+#: Response formats OpenAI documents, plus ``vtt`` which some clients send.
+RESPONSE_FORMATS = tuple(fmt.value for fmt in ResponseFormat)
+TIMESTAMP_GRANULARITIES = ("word", "segment")
+
+#: Granularities OpenAI documents. Word-level timestamps are available at the
+#: encoder's 40 ms frame floor, so both ``segment`` and ``word`` are accepted.
+SUPPORTED_GRANULARITIES = ("segment", "word")
+
+#: Server-side bounds so a stray field cannot make the model do unbounded work.
+MIN_CHUNK_SECONDS = 1.0
+MAX_CHUNK_SECONDS = 300.0
+MAX_BEAM_WIDTH = 256
+
+_TRUTHY = {"1", "true", "yes", "y", "on", "t"}
+_FALSY = {"0", "false", "no", "n", "off", "f", ""}
+
+#: Form keys this server understands. Unknown fields are ignored rather than
+#: rejected, matching how OpenAI's API tolerates extra fields.
+_KNOWN_FIELDS = frozenset(
+    {
+        "file",
+        "model",
+        "language",
+        "prompt",
+        "response_format",
+        "temperature",
+        "stream",
+        "enable_streaming",
+        "stream_partials",
+        "timestamp_granularities",
+        "timestamp_granularities[]",
+        "left_chunks",
+        "use_lm",
+        "beam_width",
+        "chunk_seconds",
+        "diarize",
+        "speaker_labels",
+    }
+)
+
+
+class APIError(Exception):
+    """An error that renders in OpenAI's error envelope."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 400,
+        code: str | None = None,
+        param: str | None = None,
+        error_type: str = "invalid_request_error",
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+        self.code = code
+        self.param = param
+        self.error_type = error_type
+        #: Extra response headers, e.g. ``Retry-After`` on a retryable ``503``.
+        self.headers = headers or {}
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "error": {
+                "message": self.message,
+                "type": self.error_type,
+                "param": self.param,
+                "code": self.code,
+            }
+        }
+
+
+@dataclass
+class TranscriptionParams:
+    """Validated parameters of one transcription request."""
+
+    filename: str
+    language: str | None = None
+    prompt: str | None = None
+    response_format: str = "json"
+    temperature: float = 0.0
+    streaming: bool = False
+    streaming_partials: bool = True
+    timestamp_granularities: list[str] = field(default_factory=list)
+    left_chunks: int | None = None
+    use_lm: bool | None = None
+    beam_width: int | None = None
+    chunk_seconds: float | None = None
+    #: ``None`` means "server default"; True/False override it per request.
+    diarize: bool | None = None
+
+    @property
+    def wants_timestamps(self) -> bool:
+        return bool(self.timestamp_granularities)
+
+    @property
+    def wants_words(self) -> bool:
+        return "word" in self.timestamp_granularities
+
+
+def _bad(message: str, param: str) -> APIError:
+    return APIError(message, param=param, code="invalid_value")
+
+
+def _parse_bool(value: Any, param: str) -> bool:
+    lowered = str(value).strip().lower()
+    if lowered in _TRUTHY:
+        return True
+    if lowered in _FALSY:
+        return False
+    raise _bad(f"'{value}' is not a valid boolean for '{param}'", param)
+
+
+def _parse_float(value: Any, param: str) -> float:
+    try:
+        return float(str(value))
+    except (TypeError, ValueError) as exc:
+        raise _bad(f"'{value}' is not a valid number for '{param}'", param) from exc
+
+
+def _parse_int(value: Any, param: str) -> int:
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError) as exc:
+        raise _bad(f"'{value}' is not a valid integer for '{param}'", param) from exc
+
+
+def _getlist(form: Any, key: str) -> list[Any]:
+    """Read a repeated field, tolerating a form-like object without ``getlist``."""
+    if hasattr(form, "getlist"):
+        return [v for v in form.getlist(key) if v is not None]
+    value = form.get(key)
+    return [] if value is None else [value]
+
+
+def parse_transcription_form(form: Any) -> TranscriptionParams:
+    """Turn a parsed multipart form into validated transcription params.
+
+    ``form`` only needs ``get`` (ideally also ``getlist``), so tests can pass a
+    plain mapping.
+    """
+    upload = form.get("file")
+    filename = getattr(upload, "filename", None) or "audio"
+    _ = _KNOWN_FIELDS  # documented above; unknown keys fall through unused
+
+    language: str | None = None
+    raw_language = form.get("language")
+    if raw_language not in (None, ""):
+        try:
+            language = normalize_language(raw_language)
+        except ValueError as exc:
+            raise APIError(
+                str(exc), param="language", code="unsupported_language"
+            ) from exc
+
+    response_format = str(form.get("response_format") or "json").strip().lower()
+    if not response_format:
+        response_format = "json"
+    if response_format not in RESPONSE_FORMATS:
+        raise _bad(
+            f"'{response_format}' is not a valid response_format; choose one of "
+            f"{', '.join(RESPONSE_FORMATS)}",
+            "response_format",
+        )
+
+    temperature = 0.0
+    raw_temperature = form.get("temperature")
+    if raw_temperature not in (None, ""):
+        temperature = _parse_float(raw_temperature, "temperature")
+        if not 0.0 <= temperature <= 1.0:
+            raise _bad("temperature must be between 0 and 1", "temperature")
+
+    granularities: list[str] = []
+    for value in _getlist(form, "timestamp_granularities[]") + _getlist(
+        form, "timestamp_granularities"
+    ):
+        normalized = str(value).strip().lower()
+        if not normalized:
+            continue
+        if normalized not in SUPPORTED_GRANULARITIES:
+            raise _bad(
+                "timestamp_granularities must be a subset of "
+                f"{SUPPORTED_GRANULARITIES}",
+                "timestamp_granularities[]",
+            )
+        if normalized not in granularities:
+            granularities.append(normalized)
+
+    if granularities and response_format not in ("verbose_json", "srt", "vtt"):
+        raise _bad(
+            "timestamp granularities require response_format=verbose_json, srt or vtt",
+            "timestamp_granularities[]",
+        )
+
+    stream_val = form.get("stream")
+    if stream_val in (None, ""):
+        stream_val = form.get("enable_streaming", "false")
+    streaming = _parse_bool(stream_val, "stream")
+
+    # ``stream_partials=false`` emits one event per finished utterance. It is an
+    # extension: OpenAI's own API only ever streams deltas.
+    streaming_partials = True
+    if form.get("stream_partials") not in (None, ""):
+        streaming_partials = _parse_bool(form.get("stream_partials"), "stream_partials")
+
+    left_chunks = None
+    if form.get("left_chunks") not in (None, ""):
+        left_chunks = _parse_int(form.get("left_chunks"), "left_chunks")
+        if left_chunks < 0:
+            raise _bad("left_chunks must be zero or greater", "left_chunks")
+
+    use_lm = None
+    if form.get("use_lm") not in (None, ""):
+        use_lm = _parse_bool(form.get("use_lm"), "use_lm")
+
+    beam_width = None
+    if form.get("beam_width") not in (None, ""):
+        beam_width = _parse_int(form.get("beam_width"), "beam_width")
+        if not 1 <= beam_width <= MAX_BEAM_WIDTH:
+            raise _bad(
+                f"beam_width must be between 1 and {MAX_BEAM_WIDTH}", "beam_width"
+            )
+
+    chunk_seconds = None
+    if form.get("chunk_seconds") not in (None, ""):
+        chunk_seconds = _parse_float(form.get("chunk_seconds"), "chunk_seconds")
+        if not MIN_CHUNK_SECONDS <= chunk_seconds <= MAX_CHUNK_SECONDS:
+            raise _bad(
+                f"chunk_seconds must be between {MIN_CHUNK_SECONDS} and "
+                f"{MAX_CHUNK_SECONDS}",
+                "chunk_seconds",
+            )
+
+    # Diarization: ``diarize`` and its OpenAI-style alias ``speaker_labels``.
+    # Absent means "server default"; an explicit value overrides it.
+    diarize: bool | None = None
+    for key in ("diarize", "speaker_labels"):
+        if form.get(key) not in (None, ""):
+            diarize = _parse_bool(form.get(key), key)
+
+    prompt = form.get("prompt")
+    return TranscriptionParams(
+        filename=filename,
+        language=language,
+        prompt=str(prompt) if prompt else None,
+        response_format=response_format,
+        temperature=temperature,
+        streaming=streaming,
+        streaming_partials=streaming_partials,
+        timestamp_granularities=granularities,
+        left_chunks=left_chunks,
+        use_lm=use_lm,
+        beam_width=beam_width,
+        chunk_seconds=chunk_seconds,
+        diarize=diarize,
+    )

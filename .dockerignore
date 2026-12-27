@@ -1,0 +1,10 @@
+.git
+models/
+cache/
+hf-home/
+*.wav
+.venv/
+.venv-test/
+__pycache__/
+*.py[cod]
+node_modules/

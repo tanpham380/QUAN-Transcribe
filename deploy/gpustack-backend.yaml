@@ -1,0 +1,85 @@
+# GPUStack custom inference backend for QUAN-ASR Server (Python, PyTorch).
+#
+# Import it on the Inference Backends page ("Add Backend" -> paste YAML) after
+# pushing the image. The name must end with "-custom".
+#
+# Two versions, one per image flavor:
+#
+#   version 1.0.1       framework cuda  -> PyTorch CUDA image (Dockerfile)
+#   version 1.0.1-cpu   framework cpu   -> PyTorch CPU image (Dockerfile.cpu)
+#
+# Both run the same Python server (quan-asr-server), which loads any checkpoint
+# in the QuanCTC / EmbeddingGemma-2 family natively: qnguyen3/QUAN-Transcribe-1.0
+# (config.json + units.json + model.safetensors) or 5CD-AI/VieGem-ASR (a single
+# *.pt). The encoder is google/embeddinggemma-2's audio tower, downloaded on
+# first use into HF_HOME. For gated repos (qnguyen3/QUAN-Transcribe-1.0 and
+# google/embeddinggemma-2), accept the model license on Hugging Face and set
+# HF_TOKEN.
+#
+# How the pieces fit together:
+#   image_name       the image built from this repository's Dockerfile (GPU) or
+#                    Dockerfile.cpu (CPU). It must be FULLY QUALIFIED, because
+#                    GPUStack passes it to `docker pull` verbatim.
+#   run_command      appended to the image ENTRYPOINT (["quan-asr-server",
+#                    "--serve"]), with {{model_path}}, {{model_name}}, {{port}}
+#                    and {{worker_ip}} substituted by GPUStack at deploy time
+#   custom_framework which workers can schedule this deployment onto
+#   health_check_path which route the worker polls to decide "model is ready"
+#
+# GPUStack downloads the Hugging Face model repo to {{model_path}} (may be
+# read-only) and passes it via --model-path. The server reads the checkpoint
+# identity (model_type, architectures, encoder_id, frame_rate, chunk_frames,
+# max_left_chunks, blank_id) from the checkpoint's own config.json, never from
+# a hardcoded repo name, and never writes cache files inside {{model_path}}.
+
+backend_name: QUAN-ASR-Server-custom
+default_version: "1.0.1"
+health_check_path: /health
+description: >-
+  QUAN-Transcribe-1.0 / VieGem-ASR Vietnamese ASR (EmbeddingGemma-2 encoder)
+  with an OpenAI-compatible transcription API, SSE streaming and WebSocket live
+  transcription. Ships a CUDA version and a CPU-only version.
+default_env:
+  PRELOAD: "true"
+  HF_HOME: /cache/huggingface
+  LOG_LEVEL: info
+  # VAD and the 4-gram LM are off by default; list them here only to override:
+  # USE_VAD: "true"
+  # USE_LM: "true"
+  # BEAM_WIDTH: "32"
+  # LEFT_CHUNKS: "0"    # streaming lookback: 0 = lowest latency
+  # API_KEY: "sk-..."   # require a bearer token on every request
+version_configs:
+  "1.0.1":
+    # CUDA image: PyTorch with the cu126 wheels on a CUDA 12.6 runtime base.
+    image_name: docker.io/phamthanhtanlop92/quan-asr:1.0.1-gpu
+    custom_framework: cuda
+    run_command: >-
+      --model-path {{model_path}}
+      --served-model-name {{model_name}}
+      --host {{worker_ip}}
+      --port {{port}}
+  "1.0.1-cpu":
+    # CPU image: plain torch CPU wheels. DEVICE=cpu pins the device so a machine
+    # that happens to have a GPU is still driven on the CPU.
+    image_name: docker.io/phamthanhtanlop92/quan-asr:1.0.1-cpu
+    custom_framework: cpu
+    env:
+      DEVICE: cpu
+      # CPU decoding is one FP32 GEMM pipeline per core, so coalescing buys
+      # little throughput; keep the gather window short.
+      MICROBATCH_SECONDS: "0.25"
+      MICROBATCH_MAX_WAIT_MS: "10"
+      # Bounded decode queue: a full queue returns 503 with a Retry-After
+      # derived from the backlog instead of growing latency without limit.
+      MAX_QUEUE: "256"
+      # Cap each forward pass at 30 s of audio so a long file cannot stall a
+      # live session: the scheduler can preempt between launches.
+      SUBBATCH_SECONDS: "30"
+      # Call audio is mostly silence; VAD skips it and cuts on real pauses.
+      USE_VAD: "true"
+    run_command: >-
+      --model-path {{model_path}}
+      --served-model-name {{model_name}}
+      --host {{worker_ip}}
+      --port {{port}}
