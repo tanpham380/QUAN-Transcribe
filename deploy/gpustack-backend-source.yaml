@@ -21,7 +21,7 @@ metadata:
 spec:
   content: |
     backend_name: QUAN-ASR-Server-custom
-    default_version: "1.0.2.4"
+    default_version: "1.0.2.5"
     health_check_path: /health
     description: >-
       QUAN-Transcribe-1.0 / VieGem-ASR Vietnamese ASR (EmbeddingGemma-2 encoder)
@@ -32,16 +32,16 @@ spec:
       HF_HOME: /cache/huggingface
       LOG_LEVEL: info
     version_configs:
-      "1.0.2.4":
-        image_name: docker.io/phamthanhtanlop92/quan-asr:v1.0.2.4-gpu
+      "1.0.2.5":
+        image_name: docker.io/phamthanhtanlop92/quan-asr:v1.0.2.5-gpu
         built_in_frameworks: ["cuda"]
         run_command: >-
           --model-path {{model_path}}
           --served-model-name {{model_name}}
           --host {{worker_ip}}
           --port {{port}}
-      "1.0.2.4-cpu":
-        image_name: docker.io/phamthanhtanlop92/quan-asr:v1.0.2.4-cpu
+      "1.0.2.5-cpu":
+        image_name: docker.io/phamthanhtanlop92/quan-asr:v1.0.2.5-cpu
         built_in_frameworks: ["cpu"]
         env:
           DEVICE: cpu
