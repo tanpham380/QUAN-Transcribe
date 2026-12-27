@@ -1,0 +1,41 @@
+name: Docker cleanup
+
+# One-shot purge of stale Docker Hub tags. Runs on demand from the Actions tab;
+# the token lives in the DOCKERHUB_USERNAME environment secret and should be
+# revoked after the run.
+#
+# Keeps the live tags: latest-gpu, latest-cpu, and the two most recent version
+# lines (v1.0.2.4 and v1.0.2.5). Everything else goes: the Go-era ONNX images
+# and the superseded v1.0.2 through v1.0.2.3 builds.
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: docker-cleanup
+  cancel-in-progress: false
+
+jobs:
+  purge:
+    name: Purge old tags
+    runs-on: ubuntu-latest
+    environment: DOCKERHUB_USERNAME
+    permissions: {}
+    steps:
+      - name: Delete stale tags
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          REPO: phamthanhtanlop92/quan-asr
+        run: |
+          set -u
+          keep="latest-gpu latest-cpu v1.0.2.4-gpu v1.0.2.4-cpu v1.0.2.5-gpu v1.0.2.5-cpu"
+          tags=$(curl -s "https://hub.docker.com/v2/repositories/${REPO}/tags/?page_size=100" \
+            | python3 -c 'import json,sys; [print(t["name"]) for t in json.load(sys.stdin)["results"]]')
+          for tag in $tags; do
+            case " $keep " in *" $tag "*) continue;; esac
+            code=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE \
+              -u "${DOCKERHUB_USERNAME}:${DOCKERHUB_TOKEN}" \
+              "https://hub.docker.com/v2/repositories/${REPO}/tags/${tag}/")
+            echo "deleted ${tag} (${code})"
+          done
