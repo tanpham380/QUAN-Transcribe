@@ -175,21 +175,18 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     logger.info(
         "effective config: %s", json.dumps(settings.tuned_summary(), sort_keys=True)
     )
-    preload_task: asyncio.Task[None] | None = None
     if settings.preload:
-
-        async def _preload_model() -> None:
-            try:
-                await run_in_threadpool(engine.load)
-                await run_in_threadpool(engine.warmup)
-                logger.info("model preload and warmup complete; engine is ready")
-            except EngineNotReady as exc:
-                # The same card and the same weights will fail again, so do not
-                # serve half-loaded: exit and let the supervisor restart.
-                logger.error("model preload failed: %s", exc)
-                raise SystemExit(1) from exc
-
-        preload_task = asyncio.create_task(_preload_model())
+        # Load before the first request is served: the port opens only once the
+        # model is ready, so /health and the first transcription always agree.
+        try:
+            await run_in_threadpool(engine.load)
+            await run_in_threadpool(engine.warmup)
+            logger.info("model preload and warmup complete; engine is ready")
+        except EngineNotReady as exc:
+            # The same card and the same weights will fail again, so do not
+            # serve half-loaded: exit and let the supervisor restart.
+            logger.error("model preload failed: %s", exc)
+            raise SystemExit(1) from exc
     else:
         logger.info("preload disabled; the model loads on the first request")
 
@@ -197,8 +194,6 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         _shutting_down = True
-        if preload_task and not preload_task.done():
-            preload_task.cancel()
         # Graceful drain: tell every live socket the server is going away, give
         # in-flight streams SHUTDOWN_DRAIN_SECONDS to finish, then close the rest.
         await _drain_live_sockets()

@@ -1279,11 +1279,10 @@ def test_preload_failure_exits_the_process():
     try:
 
         async def enter():
+            # The load now runs inside the lifespan, so the failure surfaces
+            # while entering, before the server ever serves a request.
             async with server.lifespan(server.app):
-                # Let the preload task run and die with SystemExit; the thread
-                # pool round trip needs real time, not just loop yields.
-                for _ in range(10):
-                    await asyncio.sleep(0.02)
+                pass
 
         with pytest.raises(SystemExit):
             asyncio.run(enter())
