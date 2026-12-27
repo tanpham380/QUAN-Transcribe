@@ -3451,6 +3451,19 @@ def test_word_timestamps_maps_units_to_words_at_boundary():
     ]
 
 
+def test_word_timestamps_treats_a_leading_space_as_a_boundary():
+    from app.engine import word_timestamps
+
+    # The checkpoint tokenizer renders the sentencepiece boundary as a space.
+    decode = {2: " ng", 3: "uy", 4: "en", 5: " test"}.get
+    ids = np.array([2, 2, 3, 3, 4, 0, 5, 5], dtype=np.int64)
+    words = word_timestamps(ids, lambda u: decode(u[0]) if u else "")
+    assert [(w.text, w.start, w.end) for w in words] == [
+        ("nguyen", 0.0, 0.20),
+        ("test", 0.24, 0.32),
+    ]
+
+
 def test_word_timestamps_drops_leading_blanks_and_trailing_silence():
     from app.engine import word_timestamps
 

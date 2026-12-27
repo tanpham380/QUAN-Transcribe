@@ -94,8 +94,9 @@ def word_timestamps(ids: np.ndarray, decode_units: Any) -> list[Word]:
     """Map a piece's per-frame argmax to word spans at the ``▁`` boundary.
 
     ``ids`` is the per-frame argmax over one piece. Each collapsed run is one
-    unit; blank runs are dropped. A unit whose text starts with ``▁`` opens a new
-    word, so the word's start is its first unit's frame and its end is its last
+    unit; blank runs are dropped. A unit whose text opens with a sentencepiece
+    boundary (``▁`` raw, a leading space after the tokenizer) opens a new word,
+    so the word's start is its first unit's frame and its end is its last
     unit's frame, at the 40 ms frame floor. Times are relative to the piece; the
     caller adds the piece's offset in the source file.
     """
@@ -106,10 +107,14 @@ def word_timestamps(ids: np.ndarray, decode_units: Any) -> list[Word]:
         if unit_id == BLANK_ID:
             continue
         piece = decode_units([unit_id])
-        if piece.startswith(WORD_BOUNDARY):
+        if not piece:
+            continue
+        # A word opens at a sentencepiece boundary. The raw tokenizer keeps
+        # it as "▁"; the checkpoint tokenizer renders it as a leading space.
+        if piece[0] in (WORD_BOUNDARY, " "):
             if text:
                 words.append(Word(text=text, start=start, end=end))
-            text = piece[len(WORD_BOUNDARY) :]
+            text = piece[1:]
             start = first * FRAME_SECONDS
             end = last * FRAME_SECONDS
         else:
