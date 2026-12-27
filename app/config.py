@@ -285,7 +285,11 @@ def auto_tune(settings: Settings) -> Settings:
     if _get("MAX_QUEUE") is None:
         overrides["max_queue"] = max(32, min(512, int(_ram_gb() * 16)))
     if _get("MAX_INFLIGHT_REQUESTS") is None:
-        overrides["max_inflight_requests"] = max(4, min(32, os.cpu_count() or 4))
+        # The queue already bounds total audio; admission follows it so a burst
+        # waits in queue instead of meeting a small 503 cap.
+        overrides["max_inflight_requests"] = overrides.get(
+            "max_queue", settings.max_queue
+        )
     if settings.use_vad and _get("VAD_THRESHOLD") is None:
         overrides["vad_threshold"] = 0.5 if _silero_installed() else 0.01
     if _get("USE_LM") is None:

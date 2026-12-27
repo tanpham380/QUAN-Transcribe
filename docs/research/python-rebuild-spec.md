@@ -72,7 +72,7 @@ Operators only need core env vars in `.env` (`MODEL`, `HOST`, `PORT`, `DEVICE`, 
 | `subbatch_seconds` | CUDA: `60` if `free_vram_gb >= 12` else `30`; CPU: `30`. |
 | `window_ms` / `max_requests` | CUDA: `20 ms` / `8`; CPU: `10 ms` / `4`. |
 | `max_queue` | `max(32, min(512, int(avail_ram_gb * 16)))`. |
-| `max_inflight_requests` | `max(4, min(32, cpu_count))`. |
+| `max_inflight_requests` | `max_queue` (admission follows the queue). |
 | `vad_backend` / `vad_threshold` | `silero` (`0.5` / `0.35`) if `silero-vad` installed; else `energy` (`0.01`). |
 | `use_lm` | `True` only when both `kenlm` is importable and `lm/*.bin` exists; else `False`. |
 | `served_model_name` | CLI `--served-model-name`, else repo name / directory basename from `MODEL`. |
