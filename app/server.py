@@ -184,9 +184,10 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
                 await run_in_threadpool(engine.warmup)
                 logger.info("model preload and warmup complete; engine is ready")
             except EngineNotReady as exc:
-                # Do not crash the container: /health reports the failure so an
-                # operator can fix the cause (token, disk, GPU) and restart.
+                # The same card and the same weights will fail again, so do not
+                # serve half-loaded: exit and let the supervisor restart.
                 logger.error("model preload failed: %s", exc)
+                raise SystemExit(1) from exc
 
         preload_task = asyncio.create_task(_preload_model())
     else:

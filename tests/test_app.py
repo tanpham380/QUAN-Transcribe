@@ -1262,6 +1262,35 @@ def test_health(client):
     assert body["language"] == "vi"
 
 
+def test_preload_failure_exits_the_process():
+    import asyncio
+
+    import pytest
+
+    from app import server
+    from app.engine import EngineNotReady
+
+    class Failing(FakeEngine):
+        def load(self):
+            raise EngineNotReady("cuda out of memory")
+
+    original = server.engine
+    server.engine = Failing()
+    try:
+
+        async def enter():
+            async with server.lifespan(server.app):
+                # Let the preload task run and die with SystemExit; the thread
+                # pool round trip needs real time, not just loop yields.
+                for _ in range(10):
+                    await asyncio.sleep(0.02)
+
+        with pytest.raises(SystemExit):
+            asyncio.run(enter())
+    finally:
+        server.engine = original
+
+
 def test_ready_and_live_probes(client):
     # When loaded, /ready, /readyz, /live, /livez should succeed
     res_ready = client.get("/ready")
