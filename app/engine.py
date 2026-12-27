@@ -1296,6 +1296,16 @@ class TranscriptionEngine:
         decode_units = getattr(asr, "decode_units", None) if asr is not None else None
         if decode_units is None:
             return
+        # The library's decode_units strips the leading boundary off every
+        # piece, so word boundaries would vanish. When the checkpoint carries
+        # its own tokenizer, decode each unit raw and keep the boundary.
+        tokenizer = getattr(asr, "tokenizer", None)
+        gemma_ids = getattr(asr, "gemma_ids", None)
+        if tokenizer is not None and gemma_ids is not None:
+
+            def decode_units(unit_ids: list[int]) -> str:
+                return tokenizer.decode([gemma_ids[u - 2] for u in unit_ids if u >= 2])
+
         for segment, (start, _end), piece_ids in zip(
             segments, offsets, ids, strict=False
         ):
