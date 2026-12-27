@@ -82,7 +82,14 @@ class PinnedStager:
         if device_type != "cuda":
             # Pinning only pays off for a CUDA target; elsewhere stay pageable.
             return
-        self._buffer = torch.empty(self._capacity, dtype=torch.float32, pin_memory=True)
+        try:
+            self._buffer = torch.empty(
+                self._capacity, dtype=torch.float32, pin_memory=True
+            )
+        except RuntimeError:
+            # No CUDA driver on this host: pinning is unavailable, stay
+            # pageable rather than failing every forward.
+            return
         self._device_type = device_type
         logger.debug("pinned live buffer allocated (%d samples)", self._capacity)
 

@@ -229,6 +229,10 @@ def _log_probs(logits: Any) -> np.ndarray:
         import torch
     except ImportError:
         return np.asarray(logits, dtype=np.float32)
+    if not isinstance(logits, torch.Tensor):
+        # The test doubles hand back numpy log-probs even when torch is
+        # installed; pass them through instead of calling tensor methods.
+        return np.asarray(logits, dtype=np.float32)
     return torch.log_softmax(logits.float(), dim=-1).cpu().numpy()
 
 
