@@ -236,6 +236,21 @@ app.add_middleware(
 )
 
 
+@app.middleware("http")
+async def _access_log(request: Request, call_next) -> Response:
+    """One line per HTTP request so operators can watch traffic and latency."""
+    started = time.monotonic()
+    response = await call_next(request)
+    logger.info(
+        "%s %s -> %d %.0fms",
+        request.method,
+        request.url.path,
+        response.status_code,
+        (time.monotonic() - started) * 1000,
+    )
+    return response
+
+
 # --------------------------------------------------------------------------- #
 # error handling
 # --------------------------------------------------------------------------- #
@@ -920,6 +935,7 @@ async def transcribe_stream(websocket: WebSocket) -> None:
         Accepted as an alternative to the ``Authorization`` header.
     """
     await websocket.accept()
+    logger.info("ws session open: %s", websocket.url.path)
 
     if not engine.is_loaded:
         msg = (
@@ -1232,6 +1248,7 @@ async def realtime(websocket: WebSocket) -> None:
     the final text. The transcript is the model's native output, unchanged.
     """
     await websocket.accept()
+    logger.info("ws session open: %s", websocket.url.path)
 
     if not engine.is_loaded:
         msg = (
