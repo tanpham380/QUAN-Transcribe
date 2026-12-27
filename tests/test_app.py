@@ -2501,8 +2501,8 @@ def test_auto_tune_fills_unset_knobs():
     assert settings.microbatch_max_wait_ms == 10.0
     assert settings.microbatch_max_requests == 4
     assert 32 <= settings.max_queue <= 512
-    # Admission follows the queue: no small 503 cap below it.
-    assert settings.max_inflight_requests == settings.max_queue
+    # No admission cap: the queue is the only backpressure.
+    assert settings.max_inflight_requests == 0
     # Checkpoint unreadable (repo id, not downloaded): spec fallbacks.
     assert settings.left_chunks == 8
     assert settings.stream_step_seconds == 0.48
