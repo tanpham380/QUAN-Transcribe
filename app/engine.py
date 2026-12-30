@@ -1363,19 +1363,45 @@ class TranscriptionEngine:
         # with ``wavs``. Pieces with different prompts still share one GPU
         # forward batch; only their CPU decode closure differs.
         bias_list = context[5] if len(context) > 5 else None
+        # Per-piece confidence sink (avg_logprob, no_speech_prob), aligned with
+        # ``wavs``. Filled by both decode branches so verbose_json reports real
+        # confidence instead of the 0.0 fallback.
+        stats_sink = context[6] if len(context) > 6 else None
 
         if decoder is None:
             if sink is None:
-                return asr._run(wavs, streaming, left_chunks, None, beam_width)
+                texts = asr._run(wavs, streaming, left_chunks, None, beam_width)
+                if stats_sink is not None:
+                    # The greedy text came from asr._run, which hides its logits;
+                    # one extra forward gives the frame logits the stats need.
+                    # Doubles that only implement _run hand back None (or a
+                    # single-row batch), so guard and leave those pieces' stats
+                    # None rather than crashing the whole batch.
+                    logits, lens = asr._forward(wavs, streaming, left_chunks)
+                    if logits is not None and lens is not None:
+                        lp_all = _log_probs(logits)
+                        for index in range(len(wavs)):
+                            if index < lp_all.shape[0]:
+                                stats_sink.append(
+                                    _piece_stats(lp_all[index, : int(lens[index])])
+                                )
+                            else:
+                                stats_sink.append(None)
+                    else:
+                        stats_sink.extend([None] * len(wavs))
+                return texts
             # Word timestamps: one forward, then greedy text and per-piece
             # argmax ids from the same logits. The argmax is one batched D2H
             # copy, sliced per piece on the CPU.
             logits, lens = asr._forward(wavs, streaming, left_chunks)
             best = logits.argmax(-1).cpu().numpy()
+            lp_all = _log_probs(logits)
             texts: list[str] = []
             for index in range(len(wavs)):
                 ids = best[index, : int(lens[index])]
                 sink.append(ids)
+                if stats_sink is not None:
+                    stats_sink.append(_piece_stats(lp_all[index, : int(lens[index])]))
                 texts.append(asr.decode_units(_greedy_ids(ids)))
             return texts
 
@@ -1385,6 +1411,9 @@ class TranscriptionEngine:
             for index in range(len(wavs)):
                 sink.append(best[index, : int(lens[index])])
         log_probs = _log_probs(logits)
+        if stats_sink is not None:
+            for index in range(len(wavs)):
+                stats_sink.append(_piece_stats(log_probs[index, : int(lens[index])]))
 
         def decode_one(index: int) -> str:
             lp = log_probs[index, : int(lens[index])]
@@ -1690,8 +1719,15 @@ class TranscriptionEngine:
         started = time.time()
         texts = submission.result()
         ids = submission.ids()
+        stats = submission.stats()
         self._record(len(wav) / SAMPLE_RATE, time.time() - started)
         segments = build_segments(texts, offsets)
+        # Confidence metadata is per piece and aligns 1:1 with the segments
+        # build_segments produced (one segment per piece, empty text included).
+        if stats is not None:
+            for segment, piece_stats in zip(segments, stats, strict=False):
+                if piece_stats is not None:
+                    segment.avg_logprob, segment.no_speech_prob = piece_stats
         if ids is not None:
             self._attach_words(segments, offsets, ids)
         if diarize is None:

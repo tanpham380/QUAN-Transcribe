@@ -5094,3 +5094,96 @@ def test_word_timestamps_causal_delay_stays_bounded():
     assert seg.words
     assert seg.words[0].start >= 0.0
     assert seg.words[0].end >= seg.words[0].start
+
+
+def test_confidence_stats_reach_segments_and_verbose_json():
+    from app.config import Settings
+    from app.engine import TranscriptionEngine
+
+    class StatsAsr:
+        """A batch-aware double whose forward emits known frame logits.
+
+        Frame 0 is blank (argmax 0); every later frame peaks at logit 2.0 on
+        unit 5. So the greedy avg_logprob is exactly 2.0 and no_speech_prob is
+        the single blank frame's fraction.
+        """
+
+        device = "cpu"
+        lm_decoder = None
+        model = type("M", (), {"cfg": type("C", (), {"chunk_frames": 12})})()
+
+        def _forward(self, wavs, streaming, left_chunks):
+            n = len(wavs)
+            T, V = 25, 8
+            logits = np.zeros((n, T, V), dtype=np.float32)
+            logits[:, 1:, 5] = 2.0
+            return logits, np.array([T] * n)
+
+        def _run(self, wavs, streaming, left_chunks, decoder, beam_width):
+            return ["alo call"] * len(wavs)
+
+        def decode_units(self, ids):
+            return "alo call"
+
+    # Greedy (no LM) branch: stats come from the extra forward the batch runner
+    # makes because asr._run hides its logits.
+    engine = TranscriptionEngine(replace(Settings.from_env(), use_lm=False))
+    engine._asr = StatsAsr()
+    segments = engine.transcribe(np.ones(8000, np.float32))
+    assert segments
+    seg = segments[0]
+    assert seg.avg_logprob == pytest.approx(2.0, abs=1e-3)
+    assert seg.no_speech_prob is not None
+    assert 0.0 < seg.no_speech_prob < 0.5
+
+    # verbose_json renders the real values, not the 0.0 fallback.
+    from app.formats import to_verbose_json
+
+    payload = to_verbose_json(segments, language="vi", duration=0.5, model="m")
+    assert payload["segments"][0]["avg_logprob"] == pytest.approx(2.0, abs=1e-3)
+    assert payload["segments"][0]["no_speech_prob"] > 0.0
+
+    # LM branch: stats come from the log_probs the model thread already has.
+    class Dec:
+        alpha = 0.3
+        beta = 1.0
+
+        def decode(self, lp, beam_width, **kwargs):
+            return [5]
+
+    class LmAsr(StatsAsr):
+        lm_decoder = Dec()
+
+    engine_lm = TranscriptionEngine(replace(Settings.from_env(), use_lm=True))
+    engine_lm._asr = LmAsr()
+    segs_lm = engine_lm.transcribe(np.ones(8000, np.float32))
+    assert segs_lm[0].avg_logprob == pytest.approx(2.0, abs=1e-3)
+    assert segs_lm[0].no_speech_prob is not None
+
+
+def test_vad_keeps_quiet_alo_and_drops_silence_blip():
+    from app.vad import VAD_WINDOW_SAMPLES, VadConfig, _probs_to_regions
+
+    config = VadConfig()
+    n_win = 20
+    total = n_win * VAD_WINDOW_SAMPLES
+
+    # A quiet piece: 18 background windows at 1.2e-8 and a real 2-window "alo"
+    # at 3e-8 with Silero probs 0.68/0.53. The median-of-quiet-half floor is
+    # 1.2e-8, so the old ``seg_peak <= floor * 4`` gate dropped this real burst;
+    # the background-percentile gate keeps it.
+    energies = np.full(n_win, 1.2e-8, dtype=np.float64)
+    energies[9] = energies[10] = 3e-8
+    probs = np.full(n_win, 0.1, dtype=np.float64)
+    probs[9], probs[10] = 0.68, 0.53
+    regions = _probs_to_regions(probs, config, total, energies)
+    assert regions, "the quiet 2-window 'alo' must survive the click gate"
+    lo, hi = regions[0]
+    assert lo <= 9 * VAD_WINDOW_SAMPLES
+    assert hi >= 11 * VAD_WINDOW_SAMPLES
+
+    # A pure-silence blip (peak at the background level) is still rejected.
+    energies2 = np.full(n_win, 1.2e-8, dtype=np.float64)
+    probs2 = np.full(n_win, 0.1, dtype=np.float64)
+    probs2[5] = probs2[6] = 0.9
+    assert _probs_to_regions(probs2, config, total, energies2) == []

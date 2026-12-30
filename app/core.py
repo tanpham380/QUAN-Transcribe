@@ -165,7 +165,7 @@ class _CircuitBreaker:
 class _Piece:
     """One audio piece waiting for its turn through the model."""
 
-    __slots__ = ("bias_words", "ids", "job", "ordinal", "text", "wav")
+    __slots__ = ("bias_words", "ids", "job", "ordinal", "stats", "text", "wav")
 
     def __init__(self, job: _Job, wav: np.ndarray, ordinal: int) -> None:
         self.job = job
@@ -180,6 +180,10 @@ class _Piece:
         #: Per-piece OpenAI ``prompt`` bias words, copied from the job context
         #: at submit time so coalesced pieces keep their own bias set.
         self.bias_words: frozenset[str] | None = None
+        #: ``(avg_logprob, no_speech_prob)`` for this piece, filled by the
+        #: engine's batch runner from the piece's frame logits. None when the
+        #: job did not ask for confidence metadata.
+        self.stats: tuple[float, float] | None = None
 
 
 class _Job:
@@ -202,6 +206,7 @@ class _Job:
         "remaining",
         "result",
         "signature",
+        "stats",
         "texts",
     )
 
@@ -226,6 +231,12 @@ class _Job:
             isinstance(context, tuple) and len(context) >= 5 and context[4] is True
         )
         self.ids: list[list[int] | None] | None = [None] * pieces if word_ts else None
+        # Confidence metadata (avg_logprob, no_speech_prob) rides alongside the
+        # texts for every bulk piece, so verbose_json can report real values
+        # instead of the 0.0 fallback. Interactive jobs carry no pieces.
+        self.stats: list[tuple[float, float] | None] | None = (
+            [None] * pieces if pieces else None
+        )
         self.remaining = pieces
         self.result: Any = None
         self.error: BaseException | None = None
@@ -362,6 +373,11 @@ class BulkSubmission:
         """Per-piece frame argmax ids, or None when words were not requested."""
         self._job.done.wait()
         return self._job.ids
+
+    def stats(self) -> list[tuple[float, float] | None] | None:
+        """Per-piece ``(avg_logprob, no_speech_prob)``, or None for bulk-less jobs."""
+        self._job.done.wait()
+        return self._job.stats
 
 
 class EngineCore:
@@ -1055,11 +1071,16 @@ class EngineCore:
         # job's context), so pieces from different prompts that coalesce into
         # one GPU batch still decode with their own bias set.
         bias_list = [getattr(piece, "bias_words", None) for piece in sub]
+        # Confidence metadata sink, aligned with ``sub``. The engine's batch
+        # runner fills one (avg_logprob, no_speech_prob) per piece; we attach
+        # them to the pieces before settling so the job can report them.
+        stats_sink: list[tuple[float, float] | None] = []
         if is_tuple5:
             # Replace the flag with the sink _run_batch fills (a list when words
-            # were asked for, None otherwise), and append the bias list.
+            # were asked for, None otherwise), and append the bias list and the
+            # stats sink.
             sink: list[list[int]] | None = [] if word_ts else None
-            context: Any = (*base[:4], sink, bias_list)
+            context: Any = (*base[:4], sink, bias_list, stats_sink)
         else:
             sink = None
             context = base
@@ -1073,6 +1094,9 @@ class EngineCore:
             if sink is not None and len(sink) == len(sub):
                 for piece, ids in zip(sub, sink, strict=True):
                     piece.ids = ids
+            if is_tuple5 and len(stats_sink) == len(sub):
+                for piece, stats in zip(sub, stats_sink, strict=True):
+                    piece.stats = stats
         except BaseException as exc:
             # A model forward failure (CUDA OOM, transient runtime error) feeds
             # the circuit breaker; load shedding and client errors do not.
@@ -1208,6 +1232,8 @@ class EngineCore:
         job.texts[piece.ordinal] = text
         if job.ids is not None:
             job.ids[piece.ordinal] = piece.ids
+        if job.stats is not None:
+            job.stats[piece.ordinal] = piece.stats
         if job.remaining <= 0:
             job.result = job.texts
             self.jobs_run += 1

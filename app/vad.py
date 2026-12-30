@@ -575,17 +575,24 @@ def _probs_to_regions(
     # Adaptive peak gate: a rigid 0.8 swallows a real 64 ms "alo" that peaks at
     # 0.68, so the gate tracks th_on instead.
     eff_peak_gate = min(config.peak_gate, max(th_on + 0.10, 0.60))
+    # True-silence reference for the click gate. The median ``floor`` is the
+    # middle of the quietest half, so on a short quiet piece the piece's own
+    # speech lifts that floor and a real "alo" can read as below it. The 10th
+    # percentile sits at genuine background, so a click (peak at background)
+    # is rejected while quiet speech (peak above background) survives.
+    has_energies = energies is not None and len(energies) == n
+    background = float(np.percentile(energies, 10)) if has_energies else floor
 
     def keep(start_win: int, end_win: int, peak: float) -> bool:
         if end_win - start_win >= min_speech:
             return True
         # A short run survives only when it spans at least two windows (64 ms)
-        # and its peak energy is clearly above the noise floor, so a single
+        # and its peak energy is clearly above the true background, so a single
         # click is rejected while a real "alo"/"ok" burst passes.
         if peak >= eff_peak_gate and end_win - start_win >= 2:
-            if energies is not None and len(energies) == n:
+            if has_energies:
                 seg_peak = float(np.max(energies[start_win:end_win]))
-                if seg_peak <= floor * 4.0:
+                if seg_peak <= background * 2.0:
                     return False
             return True
         return False
@@ -627,9 +634,12 @@ def _probs_to_regions(
     expanded: list[tuple[int, int]] = []
     for start_win, end_win in regions:
         lo_win = start_win
-        if energies is not None and len(energies) == n:
+        if has_energies:
+            # Roll back to the last true-silence frame within the lookback, so
+            # the head reaches the utterance onset instead of stopping at the
+            # first frame that dips to the (inflated) median floor.
             for j in range(start_win, max(-1, start_win - lookback - 1), -1):
-                if j < 0 or energies[j] <= floor:
+                if j < 0 or energies[j] <= background * 2.0:
                     lo_win = max(0, j)
                     break
         lo = max(0, (lo_win - pad) * VAD_WINDOW_SAMPLES)
