@@ -635,6 +635,33 @@ def test_confidence_gate_keeps_beam_when_leading_is_weak():
     assert segments[0].text == "call"
 
 
+def test_confidence_gate_rescues_quiet_leading_word():
+    engine = _engine(use_lm=True)
+    # A quiet but real opening "alo" (CTC confidence ~0.37, below the old
+    # 0.70 gate and below the loud "call"), which the beam drops. The absolute
+    # floor rescues it so the text keeps "alo" and matches the greedy words.
+    stub = _gate_asr(
+        [
+            [-10.0, -1.0, -10.0],
+            [-10.0, -1.0, -10.0],
+            [-10.0, -10.0, 0.0],
+            [-10.0, -10.0, 0.0],
+        ]
+    )
+
+    class Decoder:
+        alpha = 0.3
+        beta = 1.0
+
+        def decode(self, log_probs, beam_width, **kwargs):
+            return [2]  # beam says "call", dropping the quiet "alo"
+
+    stub.lm_decoder = Decoder()
+    engine._asr = stub
+    segments = engine.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32))
+    assert segments[0].text == "alo call"
+
+
 def test_engine_reports_lm_details():
     engine = _engine(use_lm=True, beam_width=16)
     engine._asr = _StubAsr()

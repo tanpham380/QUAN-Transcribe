@@ -111,6 +111,11 @@ _CONTINUATION_WORDS = frozenset(
 WORD_BOUNDARY = "\u2581"
 #: One encoder frame is 40 ms; word timestamps land on this floor.
 FRAME_SECONDS = 0.04
+#: Absolute CTC-confidence floor for rescuing an opening word the beam dropped.
+#: The old gate compared it against ``non_blank_mean``, which a loud main voice
+#: inflates, so a quiet but real "alo" never cleared it. A fixed low floor keeps
+#: real quiet onsets while still rejecting a near-silence hallucination.
+LEAD_RESUME_FLOOR = 0.30
 
 
 def _unit_runs(ids: np.ndarray) -> list[tuple[int, int, int]]:
@@ -1431,20 +1436,18 @@ class TranscriptionEngine:
                 decoder.decode(lp, beam_width=beam_width, bias_words=bias)
             )
             # Confidence-gated LM: when beam search drops the opening word the
-            # greedy CTC read with high acoustic confidence, re-decode with an
-            # attenuated alpha. The gate compares the opening word's own CTC
-            # confidence against the piece's non-blank mean, so no threshold is
-            # hardcoded. alpha/beta and the bias words are per-call arguments,
-            # so the shared decoder is never mutated and pool threads never race.
-            # A piece with no vocab axis (test doubles) or no frames carries no
-            # acoustic confidence to read, so the beam result stands.
+            # greedy CTC read kept, re-decode with an attenuated alpha. The gate
+            # is an absolute CTC-confidence floor, not a comparison against the
+            # piece's non-blank mean: a loud main voice inflates that mean, so a
+            # quiet but real "alo" never cleared the old relative gate. alpha and
+            # the bias words are per-call arguments, so the shared decoder is
+            # never mutated and pool threads never race. A piece with no vocab
+            # axis (test doubles) or no frames carries no acoustic confidence to
+            # read, so the beam result stands.
             if lp.ndim != 2 or lp.shape[0] == 0:
                 return beam_text
             argmax = lp.argmax(-1)
             greedy_text = asr.decode_units(_greedy_ids(argmax))
-            conf = _frame_confidences(lp)
-            nonblank = argmax != BLANK_ID
-            non_blank_mean = float(conf[nonblank].mean()) if nonblank.any() else 0.0
             g_words = greedy_text.split()
             b_words = beam_text.split()
             # True BOS deletion: the beam dropped the opening word and kept the
@@ -1454,7 +1457,7 @@ class TranscriptionEngine:
                 len(g_words) >= 2 and bool(b_words) and b_words[0] == g_words[1]
             ) or (len(g_words) == 1 and not b_words)
             lead_conf = _leading_word_confidence(argmax, lp)
-            if bos_deleted and lead_conf >= max(0.70, non_blank_mean * 0.85):
+            if bos_deleted and lead_conf >= LEAD_RESUME_FLOOR:
                 # VieGem-calibrated BOS protection: halve the LM weight, capped
                 # at 0.2, in one thread-safe per-call decode. The immutable C++
                 # LM state is shared, quan_transcribe/lm.py stays untouched.
@@ -1471,9 +1474,10 @@ class TranscriptionEngine:
                 ) or (len(g_words) == 1 and not p_words)
                 if not still_deleted:
                     return proxy_text
-                if lead_conf >= 0.88:
-                    return greedy_text
-                return proxy_text
+                # The encoder saw the opening word and the beam still dropped it
+                # even with the LM weight halved: the CTC read is the authority,
+                # so keep the greedy text instead of the beam's deletion.
+                return greedy_text
             return beam_text
 
         return _Deferred([partial(decode_one, index) for index in range(len(wavs))])
