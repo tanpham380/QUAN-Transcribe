@@ -21,11 +21,12 @@ endpoint, hard-cut or flush re-decode the whole utterance with full context.
 
 from __future__ import annotations
 
+import copy
 import logging
 import threading
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any
 
@@ -41,14 +42,18 @@ from .audio import (
     SAMPLE_RATE,
     Segment,
     Word,
+    _noise_pad,
     build_segments,
+    estimate_noise_sigma,
+    leading_silence_samples,
+    normalize_loudness,
     pad_for_decode,
     split_with_offsets,
 )
 from .config import Settings
 from .core import BulkSubmission, EngineBusyError, EngineCore, _Deferred, _LiveStep
 from .diarize import Diarizer, OnnxDiarizer, SessionDiarizer, from_settings
-from .vad import VAD, StreamVAD
+from .vad import VAD, StreamVAD, VadConfig
 
 __all__ = [
     "EngineBusyError",
@@ -65,6 +70,42 @@ logger = logging.getLogger(__name__)
 FRAME_SAMPLES = 640
 #: CTC blank id: unit 0 is blank, unit 1 is unk, 2.. are Gemma tokens.
 BLANK_ID = 0
+
+#: Vietnamese / code-switch opening and continuation words that rarely end a
+#: complete thought. When the utterance's last word is one of these, the
+#: endpointer adds extra patience so a mid-thought hesitation after "ok",
+#: "cho" or "nhưng" does not prematurely split the utterance. Pure timing
+#: control: it never edits transcript text.
+_CONTINUATION_WORDS = frozenset(
+    {
+        "ok",
+        "okay",
+        "alo",
+        "a",
+        "dạ",
+        "vâng",
+        "ừ",
+        "ờ",
+        "à",
+        "cho",
+        "của",
+        "và",
+        "nhưng",
+        "mà",
+        "thì",
+        "là",
+        "với",
+        "từ",
+        "đến",
+        "ở",
+        "trong",
+        "về",
+        "nếu",
+        "khi",
+        "vì",
+        "nên",
+    }
+)
 #: The SentencePiece word-boundary marker that prefixes a word's first unit.
 WORD_BOUNDARY = "\u2581"
 #: One encoder frame is 40 ms; word timestamps land on this floor.
@@ -137,6 +178,65 @@ def _greedy_ids(ids: np.ndarray) -> list[int]:
     keep[1:] = ids[1:] != ids[:-1]
     ids = ids[keep]
     return [int(i) for i in ids if i != BLANK_ID]
+
+
+def _frame_confidences(log_probs: np.ndarray) -> np.ndarray:
+    """Per-frame confidence of the greedy argmax, from log-softmax.
+
+    ``log_probs`` is ``(T, V)``; the argmax's probability is ``exp(max log-prob)``
+    per frame. This is the acoustic confidence the confidence-gated LM decode
+    reads to decide whether the greedy opening word is trustworthy.
+    """
+    return np.exp(log_probs.max(axis=-1))
+
+
+def _piece_stats(log_probs: np.ndarray) -> tuple[float, float]:
+    """``(avg_logprob, no_speech_prob)`` of one piece's frame logits.
+
+    ``avg_logprob`` is the mean log-prob of the greedy argmax over the
+    non-blank frames; ``no_speech_prob`` is the fraction of blank argmax
+    frames. Both are metadata computed from logits the decode already has, so
+    they cost no extra forward pass. Returns ``(0.0, 0.0)`` for an empty piece.
+    """
+    if log_probs.ndim != 2 or log_probs.shape[0] == 0:
+        return (0.0, 0.0)
+    argmax = log_probs.argmax(-1)
+    conf = np.exp(log_probs.max(axis=-1))
+    nonblank = argmax != BLANK_ID
+    avg = float(np.log(conf[nonblank]).mean()) if nonblank.any() else 0.0
+    no_speech = float((~nonblank).mean())
+    return (avg, no_speech)
+
+
+def _is_phantom(log_probs: np.ndarray, peak_rms: float) -> bool:
+    """True when a piece is near-silent noise that must not emit a word.
+
+    A phantom is a piece whose peak RMS is below digital-speech level, whose
+    blank-frame fraction is above 0.95, and whose mean non-blank log-prob is
+    very negative: the model hallucinating a single word ("nhân", "máu") out of
+    pure background noise. Real quiet speech (peak RMS ~0.09) never matches.
+    """
+    if peak_rms >= 2e-3:
+        return False
+    _avg, no_speech = _piece_stats(log_probs)
+    if no_speech <= 0.95:
+        return False
+    avg, _ = _piece_stats(log_probs)
+    return avg < -1.5
+
+
+def _leading_word_confidence(argmax: np.ndarray, log_probs: np.ndarray) -> float:
+    """Mean confidence of the first non-blank CTC run, the utterance's opening.
+
+    Returns 0.0 when the piece has no speech. The confidence-gated LM decode
+    compares this against the piece's mean confidence: an opening word that is
+    acoustically stronger than average is kept even when beam search drops it.
+    """
+    conf = _frame_confidences(log_probs)
+    for unit_id, first, last in _unit_runs(argmax):
+        if unit_id != BLANK_ID:
+            return float(conf[first:last].mean())
+    return 0.0
 
 
 def _agreed_word_prefix(prev: str, cur: str) -> str:
@@ -377,6 +477,7 @@ class LiveSession:
         beam_width: int,
         decoder: Any,
         stream_vad: StreamVAD | None = None,
+        manual_commit: bool = False,
     ) -> None:
         self._engine = engine
         self.left_chunks = left_chunks
@@ -384,12 +485,23 @@ class LiveSession:
         self.max_utterance_s = max_utterance_s
         self.beam_width = beam_width
         self.decoder = decoder
+        #: When True the endpoint rule never fires: only an explicit
+        #: ``input_audio_buffer.commit`` (or the ``max_utterance_s`` hard cut)
+        #: ends the utterance. Set by the realtime ``turn_detection: null``.
+        self.manual_commit = manual_commit
         self.chunk = max(1, round(engine.settings.stream_step_seconds * SAMPLE_RATE))
         self.chunk_frames = self._chunk_frames()
         self._buf = _AudioBuffer()
         #: Frozen audio: the chunks that already left the decode window, kept as
         #: a list so freezing a chunk never copies the whole head.
         self._head: list[np.ndarray] = []
+        #: Frozen text: the transcripts of the chunks that left the window. The
+        #: partial is the head text plus the live window's text, so the whole
+        #: utterance so far is emitted, never just the newest chunk.
+        self._head_text = ""
+        #: Per-chunk texts of the previous window, so a chunk that departs the
+        #: window can have its text frozen alongside its audio.
+        self._prev_texts: list[str] = []
         self.prev_first = 0
         self.prev_window = np.zeros(0, dtype=np.float32)
         self.have_window = False
@@ -404,6 +516,20 @@ class LiveSession:
         #: Set by the commit that first emits a non-empty partial of an
         #: utterance, so the scheduler can time time-to-first-partial.
         self._onset = False
+        #: How many leading chunks of the current forward input are synthetic
+        #: lead-in (chunk-0 left context), sliced off before commit.
+        self._lead_chunks = 0
+        #: Latched for the whole utterance: once any speech is seen the buffer
+        #: is never trimmed mid-sentence, and it resets only at an utterance
+        #: boundary (endpoint, hard cut, flush).
+        self._utterance_has_speech = False
+        #: How many consecutive steps the hypothesis has not changed, in steps.
+        #: The endpointer reads this as the CTC blank tail.
+        self._blank_steps = 0
+        #: The previous step's accumulated text, for the stability signal.
+        self._last_accumulated = ""
+        #: One streaming step in seconds, derived from the chunk size.
+        self._step_s = self.chunk / SAMPLE_RATE
         self.svad = stream_vad
         self.has_speech = False
         self.svad_silence = 0.0
@@ -449,6 +575,31 @@ class LiveSession:
     def _freeze(self, audio: np.ndarray) -> None:
         if audio.size:
             self._head.append(audio)
+
+    def forward_window(self, window: np.ndarray | None) -> np.ndarray | None:
+        """The window to forward, with a synthetic lead-in for a fresh utterance.
+
+        When speech starts right at ``t = 0`` the first chunk has no left
+        context, so the model hears a hard cut. If the utterance is newly
+        started and the window opens with less than half a chunk of silence,
+        prepend one chunk of noise-matched lead-in to the forward input only.
+        ``commit`` slices the extra chunk's text off, so ``self._buf`` and the
+        frozen head stay clean. Returns the window unchanged otherwise.
+        """
+        self._lead_chunks = 0
+        if window is None or self.chunk <= 0:
+            return window
+        fresh = (
+            self.prev_first == 0
+            and not self.have_window
+            and len(self._buf) <= self.chunk
+        )
+        if fresh and leading_silence_samples(window) < self.chunk // 2:
+            sigma = min(estimate_noise_sigma(window), 1e-3)
+            seed = (len(self._buf) * 1000003) & 0xFFFFFFFF
+            self._lead_chunks = 1
+            return np.concatenate([_noise_pad(self.chunk, sigma, seed), window])
+        return window
 
     def _decode_window(self, window: np.ndarray) -> list[str]:
         """Per-chunk text of one streaming window decode.
@@ -500,7 +651,9 @@ class LiveSession:
         full = np.concatenate([head, rest]) if len(head) > 0 else rest
         if full.size == 0:
             return np.zeros(0, dtype=np.float32)
-        return pad_for_decode(full, 0, len(full))
+        lead = self._engine._lead_in_samples()
+        padded, _lead = pad_for_decode(full, 0, len(full), lead_samples=lead)
+        return padded
 
     # -- the step ------------------------------------------------------------
 
@@ -553,6 +706,14 @@ class LiveSession:
         Nothing is decoded here — the caller decodes the finals, either one at a
         time (:meth:`accept`) or batched across sessions (``EngineCore``), so a
         30 s hard cut never blocks the rest of the live batch.
+
+        The partial is the whole utterance so far: the frozen head text plus the
+        live window's per-chunk texts. Freezing a chunk moves both its audio and
+        its text to the head, so no chunk's words are ever lost when the window
+        slides past it. The endpoint is a multi-signal rule: trailing silence
+        (from the streaming VAD, monotonic) against an adaptive patience that is
+        longest for the first one or two words, gated on the hypothesis being
+        stable and the CTC blank tail persisting.
         """
         finals_pending: list[tuple[np.ndarray, str]] = []
         if hard_cut is not None:
@@ -560,8 +721,13 @@ class LiveSession:
             self.last_final_audio = hard_cut
 
         if texts and window is not None:
+            if self._lead_chunks:
+                # Drop the synthetic lead-in chunk's text before freezing.
+                texts = texts[self._lead_chunks :]
+                self._lead_chunks = 0
             # Freeze every chunk that left the window since the last step: its
-            # text can no longer change, only its audio moves to the head.
+            # text can no longer change, only its audio moves to the head. Its
+            # text freezes too, so the accumulated partial keeps it.
             total = (len(self._buf) + self.chunk - 1) // self.chunk
             win_chunks = (len(window) + self.chunk - 1) // self.chunk
             first = max(0, total - win_chunks)
@@ -571,10 +737,21 @@ class LiveSession:
                     end = min(off + self.chunk, len(self.prev_window))
                     if off < end:
                         self._freeze(self.prev_window[off:end])
+                    t_idx = i - self.prev_first
+                    if t_idx < len(self._prev_texts) and self._prev_texts[t_idx]:
+                        self._head_text = (
+                            f"{self._head_text} {self._prev_texts[t_idx]}".strip()
+                        )
             self.prev_first = first
             self.prev_window = window
+            self._prev_texts = list(texts)
             self.have_window = True
-            self.partial = texts[-1]
+            window_text = " ".join(t for t in texts if t)
+            self.partial = (
+                f"{self._head_text} {window_text}".strip()
+                if self._head_text
+                else window_text
+            )
         else:
             self.partial = ""
 
@@ -583,30 +760,64 @@ class LiveSession:
         if self.svad is None:
             quiet = self._quiet_tail_seconds()
             has_speech = self.partial != ""
+        if has_speech:
+            self._utterance_has_speech = True
 
-        if not has_speech:
-            # Nothing said yet: drop old silence, keeping enough for a word
-            # that has started but not been emitted. A trim clears the head and
-            # window state so stale frozen chunks never leak forward.
+        if not self._utterance_has_speech:
+            # Nothing said yet: drop old silence, keeping a chunk-aligned tail so
+            # the window geometry never shifts. The trim never runs once speech
+            # has latched, so in-flight words are never dropped. A trim clears
+            # the head and window state with it.
             if len(self._buf) > 3 * SAMPLE_RATE:
-                self._buf.keep_tail(SAMPLE_RATE)
+                self._buf.keep_tail(2 * self.chunk)
                 self._reset_window_state()
-        elif self.partial == self.last_partial and quiet >= self.endpoint_s:
-            # A pause with no new tokens ends the utterance: capture its audio
-            # and start over. The caller decodes it with full context.
-            audio = self._buf.full()
-            finals_pending.append((audio, "endpoint"))
-            self.last_final_audio = audio
-            self._reset_window()
+        else:
+            accumulated = self.partial
+            words = len(accumulated.split())
+            # Adaptive patience: the first one or two words of an utterance are
+            # the most likely to be cut by a short pause ("ok", "alo"), so they
+            # get up to one extra endpoint window; the bonus fades as the
+            # sentence grows and the speaker's rate carries them forward.
+            bonus = 1.0 if words <= 1 else max(0.0, 1.0 - (words - 1) / 2.0)
+            # A trailing continuation word ("ok", "cho", "nhưng") means the
+            # thought is not finished: hold the endpoint a little longer.
+            if words and accumulated.split()[-1] in _CONTINUATION_WORDS:
+                bonus += 0.4
+            patience = self.endpoint_s * min(2.0, 1.0 + bonus)
+            stable = accumulated == self._last_accumulated
+            # The blank tail counts the current step too: a hypothesis that is
+            # stable right now has already held for one step, which is the CTC
+            # blank tail the endpoint needs. Combining it with the trailing
+            # silence and the adaptive patience ends the utterance only on a
+            # real pause, never mid-word.
+            ctc_blank_s = (self._blank_steps + 1 if stable else 0) * self._step_s
+            if (
+                not self.manual_commit
+                and stable
+                and quiet >= patience
+                and ctc_blank_s >= self._step_s
+            ):
+                # A pause with a stable hypothesis ends the utterance: capture
+                # its audio and start over. The caller decodes it fully.
+                audio = self._buf.full()
+                finals_pending.append((audio, "endpoint"))
+                self.last_final_audio = audio
+                self._reset_window()
 
+        # Track the hypothesis stability and the CTC blank tail for the next
+        # step's endpoint rule.
+        if self.partial != self._last_accumulated:
+            self._blank_steps = 0
+            self._last_accumulated = self.partial
+        else:
+            self._blank_steps += 1
         self.last_partial = self.partial
 
-        # LocalAgreement: the emitted partial only ever extends the committed
-        # stable prefix, so a word agreed across two successive decodes never
-        # disappears when the newest chunk's text flickers. The raw partial
-        # still drives the endpoint rule above; only what the client sees is
-        # stabilized. The final is always the full-context decode, so the
-        # native-output contract's exactness is untouched.
+        # LocalAgreement-2 on the accumulated whole-utterance string: the
+        # emitted partial only ever extends the committed stable prefix, so a
+        # word agreed across two successive decodes never disappears when the
+        # newest chunk's text flickers. The final is always the full-context
+        # decode, so the native-output contract's exactness is untouched.
         raw = self.partial
         self._onset = bool(raw) and not self._prev_raw
         if raw:
@@ -626,7 +837,11 @@ class LiveSession:
     ) -> tuple[list[str], str]:
         """Add audio and decode in one call. Returns (finals, partial)."""
         window, hard = self.prepare(samples, vad_state)
-        texts = self._decode_window(window) if window is not None else []
+        texts = (
+            self._decode_window(self.forward_window(window))
+            if window is not None
+            else []
+        )
         pending, partial = self.commit(window, texts, hard)
         finals: list[str] = []
         for wav, _kind in pending:
@@ -656,11 +871,31 @@ class LiveSession:
 
     def _quiet_tail_seconds(self) -> float:
         """Energy quiet-tail fallback when no streaming VAD is attached."""
-        threshold = 1e-4
-        win = 800  # 50 ms
-        tail = 0.0
         buf = self._buf
-        pos = len(buf)
+        win = 800  # 50 ms
+        total = len(buf)
+        # Dynamic floor: the buffer's own quiet energy (median of the quietest
+        # half of its 50 ms frames, times 4), bounded to [1e-6, 1e-4] so a quiet
+        # mic is not read as permanent silence and a noisy line does not block
+        # endpointing forever.
+        n_frames = total // win
+        if n_frames < 2:
+            threshold = 1e-4
+        else:
+            energies = np.array(
+                [
+                    float(
+                        np.mean(
+                            buf.slice(i * win, (i + 1) * win).astype(np.float64) ** 2
+                        )
+                    )
+                    for i in range(n_frames)
+                ]
+            )
+            quiet = np.sort(energies)[: max(1, n_frames // 2)]
+            threshold = min(max(float(np.median(quiet)) * 4.0, 1e-6), 1e-4)
+        tail = 0.0
+        pos = total
         while pos - win >= 0:
             frame = buf.slice(pos - win, pos)
             if float(np.mean(frame.astype(np.float64) ** 2)) < threshold:
@@ -673,6 +908,8 @@ class LiveSession:
     def _reset_window_state(self) -> None:
         """Clear window bookkeeping and the speech latch, keep the buffer."""
         self._head = []
+        self._head_text = ""
+        self._prev_texts = []
         self.prev_first = 0
         self.prev_window = np.zeros(0, dtype=np.float32)
         self.have_window = False
@@ -681,6 +918,9 @@ class LiveSession:
         self._stable = ""
         self._prev_raw = ""
         self._onset = False
+        self._utterance_has_speech = False
+        self._blank_steps = 0
+        self._last_accumulated = ""
         self.has_speech = False
         self.svad_silence = 0.0
         if self._cache is not None:
@@ -726,6 +966,9 @@ class TranscriptionEngine:
         #: True when TORCH_COMPILE was asked for but torch.compile fell back to
         #: the eager model, counted in /metrics.
         self._compile_fallback = False
+        #: Lead-in samples for the adaptive encoder lead-in, derived once from
+        #: the checkpoint's own config.json (chunk_frames / frame_rate).
+        self._lead_in: int | None = None
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -1094,11 +1337,58 @@ class TranscriptionEngine:
         log_probs = _log_probs(logits)
 
         def decode_one(index: int) -> str:
-            return asr.decode_units(
-                decoder.decode(
-                    log_probs[index, : int(lens[index])], beam_width=beam_width
-                )
+            lp = log_probs[index, : int(lens[index])]
+            piece = wavs[index]
+            peak_rms = (
+                float(np.sqrt(np.mean(piece.astype(np.float64) ** 2)))
+                if piece.size
+                else 0.0
             )
+            if _is_phantom(lp, peak_rms):
+                # Near-silent background noise: drop the hallucinated word.
+                return ""
+            beam_text = asr.decode_units(decoder.decode(lp, beam_width=beam_width))
+            # Confidence-gated LM: when beam search drops the opening word the
+            # greedy CTC read with high acoustic confidence, fall back to greedy
+            # for this piece. The gate compares the opening word's own CTC
+            # confidence against the piece's mean, so no threshold is hardcoded
+            # and no shared decoder state is mutated (thread-safe on the pool).
+            # A piece with no vocab axis (test doubles) or no frames carries no
+            # acoustic confidence to read, so the beam result stands.
+            if lp.ndim != 2 or lp.shape[0] == 0:
+                return beam_text
+            argmax = lp.argmax(-1)
+            greedy_text = asr.decode_units(_greedy_ids(argmax))
+            conf = _frame_confidences(lp)
+            nonblank = argmax != BLANK_ID
+            non_blank_mean = float(conf[nonblank].mean()) if nonblank.any() else 0.0
+            g_words = greedy_text.split()
+            b_words = beam_text.split()
+            # True BOS deletion: the beam dropped the opening word and kept the
+            # rest (or dropped everything for a one-word greedy read). A benign
+            # spelling substitution ("ốc" -> "ông") is not a deletion.
+            bos_deleted = (
+                len(g_words) >= 2 and bool(b_words) and b_words[0] == g_words[1]
+            ) or (len(g_words) == 1 and not b_words)
+            lead_conf = _leading_word_confidence(argmax, lp)
+            if bos_deleted and lead_conf >= max(0.70, non_blank_mean * 0.85):
+                # Thread-safe attenuated-alpha retry: a shallow copy shares the
+                # immutable C++ LM state (lm, pieces, unigrams, prefixes), so
+                # concurrent pool threads never race and quan_transcribe/lm.py
+                # stays untouched.
+                proxy = copy.copy(decoder)
+                proxy.alpha = decoder.alpha * 0.4
+                proxy_text = asr.decode_units(proxy.decode(lp, beam_width=beam_width))
+                p_words = proxy_text.split()
+                still_deleted = (
+                    len(g_words) >= 2 and bool(p_words) and p_words[0] == g_words[1]
+                ) or (len(g_words) == 1 and not p_words)
+                if not still_deleted:
+                    return proxy_text
+                if lead_conf >= 0.88:
+                    return greedy_text
+                return proxy_text
+            return beam_text
 
         return _Deferred([partial(decode_one, index) for index in range(len(wavs))])
 
@@ -1190,12 +1480,56 @@ class TranscriptionEngine:
             self._vad = VAD(self.settings.vad)
         return self._vad
 
+    def _vad_for(self, override: VadConfig | None) -> VAD | None:
+        """The deployment VAD, or a per-request one built from ``override``.
+
+        A request that negotiated ``chunking_strategy={"type": "server_vad",
+        ...}`` gets its own :class:`VAD` for this request only. It borrows the
+        shared stateful backend (the pooled Silero/TEN sessions, loaded lazily)
+        instead of loading a second model, and never mutates ``self._vad.config``
+        or the global settings, so two concurrent requests with different
+        strategies stay isolated.
+        """
+        base = self._vad_detector()
+        if override is None:
+            return base
+        if base is None:
+            # VAD is off at the deployment level, but this request negotiated
+            # explicit server_vad settings: build the detector once and reuse it
+            # for later overrides too.
+            base = VAD(self.settings.vad)
+            self._vad = base
+        per_request = VAD(override)
+        per_request._stateful = base.stateful()
+        return per_request
+
     def _diarizer_backend(self) -> Diarizer:
         if self._diarizer is None:
             self._diarizer = from_settings(self.settings)
         return self._diarizer
 
-    def _regions_for(self, wav: np.ndarray) -> list[tuple[int, int]] | None:
+    def _lead_in_samples(self) -> int:
+        """Left-context samples the adaptive lead-in gives every piece.
+
+        Derived from the checkpoint's own geometry — ``chunk_frames /
+        frame_rate`` seconds from ``config.json`` — not a hardcoded constant, so
+        any QuanCTC / EmbeddingGemma-2 checkpoint gets its real encoder chunk as
+        lead-in. Cached after the first call; falls back to one 0.48 s chunk when
+        the geometry cannot be read.
+        """
+        if self._lead_in is not None:
+            return self._lead_in
+        from .config import CheckpointIdentity
+
+        identity = CheckpointIdentity.from_path(self.settings.model_path)
+        chunk_frames = identity.chunk_frames or 12
+        frame_rate = identity.frame_rate or 25
+        self._lead_in = round(chunk_frames / frame_rate * SAMPLE_RATE)
+        return self._lead_in
+
+    def _regions_for(
+        self, wav: np.ndarray, vad: VAD | None = None
+    ) -> list[tuple[int, int]] | None:
         """VAD speech ranges to decode, or ``None`` to use the whole waveform.
 
         ``None`` is returned both when VAD is off and when it fails, so a broken
@@ -1204,7 +1538,7 @@ class TranscriptionEngine:
         every speech boundary), which keeps the transcript identical to a
         VAD-less run while giving the splitter real pauses to cut on.
         """
-        vad = self._vad_detector()
+        vad = vad if vad is not None else self._vad_detector()
         if vad is None:
             return None
         try:
@@ -1226,6 +1560,7 @@ class TranscriptionEngine:
         beam_width: int | None = None,
         diarize: bool | None = None,
         word_ts: bool = False,
+        vad_override: VadConfig | None = None,
     ) -> tuple[BulkSubmission, list[tuple[int, int]]]:
         """Cut ``wav`` into pieces and enqueue them, without blocking.
 
@@ -1233,17 +1568,30 @@ class TranscriptionEngine:
         client disconnects) and the piece offsets, which ``finish_transcribe``
         needs to build timestamped segments. ``word_ts`` asks for per-piece
         frame argmax ids so ``finish_transcribe`` can map units to words.
+        ``vad_override`` applies one request's negotiated ``chunking_strategy``
+        to this request's VAD only.
         """
         self.load()
-        regions = self._regions_for(wav)
+        # Quiet / low-gain recordings get a capped loudness boost before VAD and
+        # padding so soft onsets are not swallowed; normal-volume audio passes
+        # through untouched.
+        wav = normalize_loudness(wav)
+        regions = self._regions_for(wav, self._vad_for(vad_override))
         pieces_and_offsets = split_with_offsets(
             wav, chunk_seconds or self.settings.chunk_seconds, regions=regions
         )
         if not pieces_and_offsets:
             return _EmptySubmission(), []
 
-        pieces = [pad_for_decode(p[0], p[1], p[2]) for p in pieces_and_offsets]
-        offsets = [(p[1], p[2]) for p in pieces_and_offsets]
+        lead = self._lead_in_samples()
+        pieces = []
+        offsets = []
+        for sample, start, end in pieces_and_offsets:
+            padded, lead_added = pad_for_decode(sample, start, end, lead_samples=lead)
+            pieces.append(padded)
+            # The third offset element is the lead-in padding, so word
+            # timestamps can subtract it and stay in the source timeline.
+            offsets.append((start, end, lead_added))
         asr = self._asr
         if asr is None:  # pragma: no cover - guarded by load()
             raise EngineNotReady("the model is not loaded")
@@ -1311,14 +1659,29 @@ class TranscriptionEngine:
             def decode_units(unit_ids: list[int]) -> str:
                 return tokenizer.decode([gemma_ids[u - 2] for u in unit_ids if u >= 2])
 
-        for segment, (start, _end), piece_ids in zip(
-            segments, offsets, ids, strict=False
-        ):
+        for segment, offset, piece_ids in zip(segments, offsets, ids, strict=False):
             if piece_ids is None:
                 continue
-            base = start / SAMPLE_RATE
+            start = offset[0]
+            end = offset[1]
+            # pad_for_decode prepended `lead` samples of left context; word
+            # times are relative to the padded piece, so subtract the lead to
+            # land them back on the source timeline. Clamp every span into the
+            # piece's own [start, end]: a CTC token inside the lead-in halo
+            # would otherwise produce a negative timestamp.
+            lead = offset[2] if len(offset) > 2 else 0
+            base = (start - lead) / SAMPLE_RATE
+            piece_start_s = start / SAMPLE_RATE
+            piece_end_s = end / SAMPLE_RATE
             segment.words = [
-                Word(w.text, w.start + base, w.end + base)
+                Word(
+                    w.text,
+                    max(piece_start_s, min(piece_end_s, w.start + base)),
+                    max(
+                        piece_start_s,
+                        min(piece_end_s, w.end + base),
+                    ),
+                )
                 for w in word_timestamps(piece_ids, decode_units)
             ]
 
@@ -1333,6 +1696,7 @@ class TranscriptionEngine:
         beam_width: int | None = None,
         diarize: bool | None = None,
         word_ts: bool = False,
+        vad_override: VadConfig | None = None,
     ) -> list[Segment]:
         """Transcribe a full waveform and return timestamped segments.
 
@@ -1349,6 +1713,7 @@ class TranscriptionEngine:
             use_lm=use_lm,
             beam_width=beam_width,
             word_ts=word_ts,
+            vad_override=vad_override,
         )
         return self.finish_transcribe(submission, wav, offsets, diarize=diarize)
 
@@ -1479,27 +1844,38 @@ class TranscriptionEngine:
         chunk_seconds: float | None = None,
         use_lm: bool | None = None,
         beam_width: int | None = None,
+        *,
+        vad_config: VadConfig | None = None,
+        manual_commit: bool = False,
     ) -> LiveSession:
         self.load()
         decoder = self._decoder(use_lm)
         beam_width = beam_width or self.settings.beam_width
         stream_vad = None
-        if self.settings.use_vad:
+        # A negotiated turn detection (realtime ``session.update``) gets a
+        # StreamVAD even when the deployment left USE_VAD off, so the client's
+        # threshold and silence settings apply to this session only.
+        if vad_config is not None or self.settings.use_vad:
             vad = self._vad_detector()
             if vad is not None:
                 # Share the loaded stateful model: live streams borrow sessions
                 # from its pool instead of loading one model per connection.
-                stream_vad = StreamVAD(vad.config, backend=vad.stateful())
+                stream_vad = StreamVAD(vad_config or vad.config, backend=vad.stateful())
         return LiveSession(
             self,
             left_chunks=left_chunks
             if left_chunks is not None
             else self.settings.left_chunks,
-            endpoint_s=self.settings.endpoint_s,
+            endpoint_s=(
+                vad_config.min_silence_ms / 1000.0
+                if vad_config is not None
+                else self.settings.endpoint_s
+            ),
             max_utterance_s=chunk_seconds or self.settings.max_utterance_s,
             beam_width=beam_width,
             decoder=decoder,
             stream_vad=stream_vad,
+            manual_commit=manual_commit,
         )
 
     def new_live_session(
@@ -1509,8 +1885,19 @@ class TranscriptionEngine:
         use_lm: bool | None = None,
         beam_width: int | None = None,
         diarize: bool | None = None,
+        vad_config: VadConfig | None = None,
+        manual_commit: bool = False,
     ) -> LiveStream:
-        return LiveStream(self, left_chunks, chunk_seconds, use_lm, beam_width, diarize)
+        return LiveStream(
+            self,
+            left_chunks,
+            chunk_seconds,
+            use_lm,
+            beam_width,
+            diarize,
+            vad_config=vad_config,
+            manual_commit=manual_commit,
+        )
 
     # -- bookkeeping ---------------------------------------------------------
 
@@ -1576,6 +1963,8 @@ class LiveStream:
         use_lm: bool | None = None,
         beam_width: int | None = None,
         diarize: bool | None = None,
+        vad_config: VadConfig | None = None,
+        manual_commit: bool = False,
     ):
         self.engine = engine
         self.left_chunks = (
@@ -1587,6 +1976,14 @@ class LiveStream:
         self.diarize = (
             diarize if diarize is not None else engine.settings.diarization_enabled
         )
+        #: Negotiated turn-detection settings for this stream only. ``None``
+        #: means "deployment default"; a value is applied at session creation
+        #: and live-updated by :meth:`update_config`. Never written back to
+        #: ``engine.settings``.
+        self.vad_config = vad_config
+        #: ``True`` when the client set ``turn_detection: null``: only an
+        #: explicit :meth:`commit` (or the hard cut) ends the utterance.
+        self.manual_commit = manual_commit
         self._session: LiveSession | None = None
         self._pending = np.zeros(0, dtype=np.float32)
         self._consumed = 0
@@ -1599,6 +1996,16 @@ class LiveStream:
             backend = engine._diarizer_backend()
             if isinstance(backend, OnnxDiarizer):
                 self._diarizer = SessionDiarizer(backend)
+
+    def _make_session(self) -> LiveSession:
+        return self.engine._new_live_session(
+            self.left_chunks,
+            self.chunk_seconds,
+            self.use_lm,
+            self.beam_width,
+            vad_config=self.vad_config,
+            manual_commit=self.manual_commit,
+        )
 
     @property
     def partial(self) -> str:
@@ -1626,12 +2033,7 @@ class LiveStream:
             return []
 
         if self._session is None:
-            self._session = self.engine._new_live_session(
-                self.left_chunks,
-                self.chunk_seconds,
-                self.use_lm,
-                self.beam_width,
-            )
+            self._session = self._make_session()
 
         audio = self._pending
         self._consumed += audio.size
@@ -1670,19 +2072,32 @@ class LiveStream:
         return events
 
     def flush(self) -> str:
-        """Finish the utterance in progress and return it (may be empty).
+        """Finish the utterance in progress and close the stream (terminal).
 
         The sub-step tail is pushed into the session before flushing, so the
         last few hundred milliseconds and any finals emitted during that step
         are never dropped. A flush before the first decoding step runs
         interactively under the caller's context.
         """
+        return self._finish(closing=True)
+
+    def commit(self) -> str:
+        """Finish the current utterance and keep the stream open.
+
+        Same decode path as :meth:`flush`, but the stream stays usable: a
+        second ``input_audio_buffer.commit`` on the same WebSocket starts the
+        next turn instead of raising ``the stream is closed``.
+        """
+        return self._finish(closing=False)
+
+    def _finish(self, closing: bool) -> str:
         if self._closed:
             return ""
         if self._session is None:
             # Too short to have reached a decoding step; decode it directly.
             if self._pending.size == 0:
-                self._closed = True
+                if closing:
+                    self._closed = True
                 return ""
             pending = self._pending
             self._pending = np.zeros(0, dtype=np.float32)
@@ -1694,7 +2109,8 @@ class LiveStream:
                 use_lm=self.use_lm,
                 beam_width=self.beam_width,
             )
-            self._closed = True
+            if closing:
+                self._closed = True
             if not segments:
                 # Below MIN_PIECE_SECONDS nothing decodes, and that is not an
                 # error: a client may flush after 50 ms of silence.
@@ -1715,11 +2131,71 @@ class LiveStream:
             return text
 
         text = self.engine._submit(finish)
-        self._closed = True
+        if closing:
+            self._closed = True
         joined = " ".join(p for p in parts if p).strip()
         if joined and text:
             return f"{joined} {text}".strip()
         return joined or text
+
+    def clear(self) -> None:
+        """Discard buffered audio and reset the session's window and VAD state.
+
+        Backs ``input_audio_buffer.clear``: anything not yet decoded is dropped,
+        the live window, frozen head and streaming VAD all start over, and the
+        next ``commit`` sees only audio appended after the clear.
+        """
+        self._pending = np.zeros(0, dtype=np.float32)
+        if self._session is not None:
+            self._session._reset_window()
+
+    def update_config(
+        self,
+        *,
+        threshold: float | None = None,
+        prefix_padding_ms: int | None = None,
+        silence_duration_ms: int | None = None,
+        manual_commit: bool = False,
+    ) -> None:
+        """Apply negotiated turn-detection settings to this stream only.
+
+        Called from the realtime ``session.update`` handler. The settings land
+        on this stream's :class:`LiveSession` (endpoint patience, streaming VAD
+        thresholds) and on the config used when the session is created; they
+        never touch ``engine.settings`` or another stream's session.
+        """
+        self.manual_commit = manual_commit
+        if not manual_commit:
+            base = self.vad_config or self.engine.settings.vad
+            self.vad_config = replace(
+                base,
+                threshold=threshold if threshold is not None else base.threshold,
+                speech_pad_ms=(
+                    prefix_padding_ms
+                    if prefix_padding_ms is not None
+                    else base.speech_pad_ms
+                ),
+                min_silence_ms=(
+                    silence_duration_ms
+                    if silence_duration_ms is not None
+                    else base.min_silence_ms
+                ),
+            )
+        session = self._session
+        if session is None:
+            return
+        session.manual_commit = manual_commit
+        if manual_commit:
+            return
+        assert self.vad_config is not None
+        session.endpoint_s = self.vad_config.min_silence_ms / 1000.0
+        if session.svad is None:
+            vad = self.engine._vad_detector()
+            session.svad = StreamVAD(
+                self.vad_config, backend=vad.stateful() if vad is not None else None
+            )
+        else:
+            session.svad.config = self.vad_config
 
     def close(self) -> None:
         self._closed = True

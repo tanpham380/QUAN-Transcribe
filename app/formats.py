@@ -96,9 +96,17 @@ def to_verbose_json(
             "text": f" {segment.text}" if segment.text else "",
             "tokens": [],
             "temperature": 0.0,
-            "avg_logprob": 0.0,
+            "avg_logprob": (
+                round(segment.avg_logprob, 4)
+                if segment.avg_logprob is not None
+                else 0.0
+            ),
             "compression_ratio": 1.0,
-            "no_speech_prob": 0.0,
+            "no_speech_prob": (
+                round(segment.no_speech_prob, 4)
+                if segment.no_speech_prob is not None
+                else 0.0
+            ),
         }
         if segment.speaker:
             item["speaker"] = segment.speaker

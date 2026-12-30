@@ -36,6 +36,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 import logging
+import math
 import threading
 import time
 from collections import deque
@@ -56,6 +57,18 @@ ENERGY_WINDOW_SAMPLES = 512
 #: TEN VAD consumes fixed 16 ms frames: 256 samples at 16 kHz. A 512-sample VAD
 #: window is two TEN frames.
 TEN_FRAME_SAMPLES = 256
+
+#: dBFS bounds for the SNR-adaptive on-threshold lift. A clean room floors
+#: around -55 dBFS; noisy telephony climbs to -20 dBFS, where the lift saturates.
+_CLEAN_FLOOR_DB = -55.0
+_NOISY_FLOOR_DB = -20.0
+#: Maximum probability lift applied to ``th_on`` on the noisiest channel.
+_NOISY_LIFT = 0.15
+#: Clamp bounds for the adaptive on-threshold.
+_TH_ON_MIN = 0.25
+_TH_ON_MAX = 0.85
+#: Upper clamp for the running probability noise floor.
+_P_FLOOR_MAX = 0.30
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +92,22 @@ class VadConfig:
     #: syllable of a region gets clipped ("quý khách" -> "cách"). 250 ms keeps
     #: it while still discarding long silences.
     speech_pad_ms: int = 250
+    #: Peak speech probability a short run must reach to be kept even when it is
+    #: shorter than ``min_speech_ms``. A 64 ms "alo" with a clear peak survives;
+    #: this replaces the hard duration floor as the onset gate.
+    peak_gate: float = 0.8
+    #: How much the frame-energy noise floor raises the speech-on threshold. The
+    #: higher the background noise, the higher ``th_on`` climbs, so hiss and
+    #: ringback do not latch. ``th_off`` scales with ``th_on`` (hysteresis).
+    snr_gain: float = 0.5
+    #: Cap on the noise-floor estimate, so a single loud frame cannot raise the
+    #: threshold without bound.
+    noise_cap: float = 1e-2
+    #: EMA smoothing of the noise floor: how fast it follows a falling energy.
+    noise_alpha: float = 0.05
+    #: Longest dynamic pre-roll, in milliseconds: a region's head is rolled back
+    #: to the last frame whose energy touched the noise floor, bounded by this.
+    preroll_ms: int = 500
     #: When true, silence-only pieces are dropped instead of decoded. The model
     #: returns "" for them, so this is a pure compute saving, not a quality
     #: trade-off.
@@ -102,6 +131,101 @@ class VadPoolExhausted(RuntimeError):
     interleave frames through one carried state. :class:`StreamVAD` catches it
     and falls back to the energy detector.
     """
+
+
+class _NoiseFloor:
+    """Online noise-floor and SNR estimate from frame energies.
+
+    Minimum-statistics style: the floor follows a falling energy quickly (the
+    EMA ``alpha``) and a rising energy slowly (a small rise rate), so speech
+    raises the instantaneous energy without dragging the floor up with it. The
+    ratio of the latest energy to the floor is the signal-to-noise ratio. Both
+    the live :class:`StreamVAD` and the whole-file :class:`VAD` use this to scale
+    their hysteresis thresholds with the measured noise instead of a fixed one.
+    """
+
+    __slots__ = ("alpha", "cap", "floor", "peak", "rise")
+
+    def __init__(self, alpha: float, cap: float) -> None:
+        self.alpha = max(1e-4, min(1.0, alpha))
+        self.rise = self.alpha * 0.02
+        self.cap = cap
+        self.floor: float | None = None
+        self.peak = 0.0
+
+    def update(self, energy: float) -> float:
+        """Feed one frame energy; return the current noise floor."""
+        energy = max(0.0, float(energy))
+        if self.floor is None:
+            self.floor = energy
+        elif energy < self.floor:
+            self.floor += self.alpha * (energy - self.floor)
+        else:
+            self.floor += self.rise * (energy - self.floor)
+        self.floor = min(self.floor, self.cap)
+        self.peak = max(self.peak, energy)
+        return self.floor
+
+    @property
+    def snr(self) -> float:
+        """Latest energy over the noise floor, at least 1."""
+        if not self.floor or self.floor <= 0:
+            return 1.0
+        return max(1.0, self.peak / self.floor)
+
+    def reset(self) -> None:
+        self.floor = None
+        self.peak = 0.0
+
+
+def _window_energies(wav: np.ndarray, window: int) -> np.ndarray:
+    """Mean-square energy per fixed-size window, the last one zero-padded."""
+    wav = np.asarray(wav, dtype=np.float32).reshape(-1)
+    if wav.size == 0:
+        return np.zeros(0, dtype=np.float64)
+    n = max(1, (wav.size + window - 1) // window)
+    out = np.zeros(n, dtype=np.float64)
+    for i in range(n):
+        frame = wav[i * window : (i + 1) * window]
+        out[i] = float(np.mean(frame.astype(np.float64) ** 2))
+    return out
+
+
+def adaptive_thresholds(
+    threshold: float,
+    negative_ratio: float,
+    floor: float,
+    config: VadConfig,
+    p_floor: float = 0.0,
+) -> tuple[float, float]:
+    """SNR-adaptive hysteresis pair ``(th_on, th_off)`` for a noise floor.
+
+    The noise floor is mapped to dBFS (``10 * log10(floor)``): a clean room sits
+    around ``-70..-55 dBFS``, noisy telephony around ``-35..-20 dBFS``. On a
+    clean channel ``th_on`` stays at ``threshold``; as the floor climbs toward
+    ``-20 dBFS`` the on-threshold lifts smoothly by up to ``+0.15`` so a noisy
+    line needs a louder speech peak to latch. The result is clamped to
+    ``[0.25, 0.85]``.
+
+    ``th_off`` is the hysteresis deadband floor: the running probability noise
+    floor ``p_floor`` (clamped ``[0, 0.30]``) or ``th_on * negative_ratio``,
+    whichever is higher, so frames inside ``[th_off, th_on)`` hold the current
+    state instead of flickering the latch.
+    """
+    floor_db = 10.0 * math.log10(max(floor, 1e-9))
+    if floor_db <= _CLEAN_FLOOR_DB:
+        lift = 0.0
+    elif floor_db >= _NOISY_FLOOR_DB:
+        lift = _NOISY_LIFT
+    else:
+        lift = (
+            _NOISY_LIFT
+            * (floor_db - _CLEAN_FLOOR_DB)
+            / (_NOISY_FLOOR_DB - _CLEAN_FLOOR_DB)
+        )
+    th_on = min(_TH_ON_MAX, max(_TH_ON_MIN, threshold + lift))
+    th_off = max(min(max(p_floor, 0.0), _P_FLOOR_MAX), th_on * negative_ratio)
+    return th_on, th_off
 
 
 class _SessionPoolBackend:
@@ -412,39 +536,103 @@ class _EnergyBackend:
 
 
 def _probs_to_regions(
-    probs: np.ndarray, config: VadConfig, total_samples: int
+    probs: np.ndarray,
+    config: VadConfig,
+    total_samples: int,
+    energies: np.ndarray | None = None,
 ) -> list[tuple[int, int]]:
-    """Turn per-window probabilities into padded, merged speech regions."""
+    """Turn per-window probabilities into padded, merged speech regions.
+
+    The on/off thresholds are SNR-adaptive: the noise floor of ``energies`` (the
+    frame energies) raises ``th_on`` so hiss and ringback do not latch, and
+    ``th_off`` scales with it. A run is kept when it reaches ``min_speech_ms``
+    *or* when its peak probability clears ``peak_gate`` — the second rule is what
+    saves a 64 ms "alo" that the hard duration floor would swallow. Each region's
+    head is then rolled back dynamically to the last frame whose energy touched
+    the noise floor, bounded by ``preroll_ms``, so the soft onset before the
+    threshold crossing is not cut.
+    """
     threshold = config.threshold
     min_speech = max(1, round(config.min_speech_ms / 32))
     min_silence = max(1, round(config.min_silence_ms / 32))
     pad = round(config.speech_pad_ms / 32)
+    lookback = max(1, round(config.preroll_ms / 32))
+
+    n = len(probs)
+    if energies is not None and len(energies) == n:
+        floor = min(
+            float(np.median(np.sort(energies)[: max(1, n // 2)])), config.noise_cap
+        )
+    else:
+        floor = 0.0
+    # Whole-file probability noise floor: the mean of the low-probability
+    # windows, clamped like the live path's running p_floor.
+    low = probs[probs < threshold]
+    p_floor = min(max(float(low.mean()) if low.size else 0.0, 0.0), _P_FLOOR_MAX)
+    th_on, th_off = adaptive_thresholds(
+        threshold, config.negative_ratio, floor, config, p_floor
+    )
+    # Adaptive peak gate: a rigid 0.8 swallows a real 64 ms "alo" that peaks at
+    # 0.68, so the gate tracks th_on instead.
+    eff_peak_gate = min(config.peak_gate, max(th_on + 0.10, 0.60))
+
+    def keep(start_win: int, end_win: int, peak: float) -> bool:
+        if end_win - start_win >= min_speech:
+            return True
+        # A short run survives only when it spans at least two windows (64 ms)
+        # and its peak energy is clearly above the noise floor, so a single
+        # click is rejected while a real "alo"/"ok" burst passes.
+        if peak >= eff_peak_gate and end_win - start_win >= 2:
+            if energies is not None and len(energies) == n:
+                seg_peak = float(np.max(energies[start_win:end_win]))
+                if seg_peak <= floor * 4.0:
+                    return False
+            return True
+        return False
 
     regions: list[tuple[int, int]] = []
     start: int | None = None
+    in_speech = False
     silence = 0
+    peak = 0.0
     for index, prob in enumerate(probs):
-        if prob >= threshold:
+        if prob >= th_on:
             if start is None:
                 start = index
+                peak = float(prob)
+            else:
+                peak = max(peak, float(prob))
+            in_speech = True
             silence = 0
-        elif start is not None:
-            silence += 1
-            if silence >= min_silence:
-                end = index - silence + 1
-                if end - start >= min_speech:
-                    regions.append((start, end))
-                start = None
-                silence = 0
-    if start is not None and len(probs) - start >= min_speech:
+        elif in_speech and prob >= th_off:
+            # Inside the hysteresis band: hold the region open, count no silence.
+            continue
+        else:
+            in_speech = False
+            if start is not None:
+                silence += 1
+                if silence >= min_silence:
+                    end = index - silence + 1
+                    if keep(start, end, peak):
+                        regions.append((start, end))
+                    start = None
+                    silence = 0
+                    peak = 0.0
+    if start is not None and keep(start, len(probs), peak):
         regions.append((start, len(probs)))
 
-    # Expand by the padding and merge regions the padding made touch. The tail
-    # gets the same padding as the head: without it a region that ends the file
-    # loses its last padded window and the final syllable is clipped.
+    # Expand by the padding and merge regions the padding made touch. The head
+    # is first rolled back to the last floor point within the lookback (dynamic
+    # pre-roll), then padded; the tail gets the same padding as the head.
     expanded: list[tuple[int, int]] = []
     for start_win, end_win in regions:
-        lo = max(0, (start_win - pad) * VAD_WINDOW_SAMPLES)
+        lo_win = start_win
+        if energies is not None and len(energies) == n:
+            for j in range(start_win, max(-1, start_win - lookback - 1), -1):
+                if j < 0 or energies[j] <= floor:
+                    lo_win = max(0, j)
+                    break
+        lo = max(0, (lo_win - pad) * VAD_WINDOW_SAMPLES)
         hi = min(total_samples, (end_win + pad) * VAD_WINDOW_SAMPLES)
         if hi <= lo:
             continue
@@ -529,7 +717,9 @@ class VAD:
             )
             probs = self._energy.probabilities(wav)
             backend = "energy"
-        regions = _probs_to_regions(probs, self.config, len(wav))
+        regions = _probs_to_regions(
+            probs, self.config, len(wav), _window_energies(wav, VAD_WINDOW_SAMPLES)
+        )
 
         self.calls += 1
         self.seconds += time.perf_counter() - started
@@ -603,20 +793,49 @@ class StreamVAD:
         self._has_speech = False
         self._silence_windows = 0
         self._buffer = np.zeros(0, dtype=np.float32)
+        #: Online noise floor / SNR estimate that scales the hysteresis
+        #: thresholds with the measured background noise.
+        self._noise = _NoiseFloor(config.noise_alpha, config.noise_cap)
+        #: Peak probability of the current speech run, for peak-confidence
+        #: gating of short onsets.
+        self._peak = 0.0
+        #: Current-frame speech state, distinct from the utterance latch
+        #: ``_has_speech``: a frame inside the hysteresis band stays "in
+        #: speech" without re-latching, and silence is only counted once the
+        #: latch is on.
+        self._in_speech = False
+        #: Running probability noise floor (asymmetric EMA on low-prob frames),
+        #: the deadband floor for the hysteresis pair.
+        self._p_floor = 0.0
 
     @property
     def has_speech(self) -> bool:
         return self._has_speech
 
     @property
+    def peak(self) -> float:
+        """Peak speech probability seen since the last reset."""
+        return self._peak
+
+    @property
     def silence_s(self) -> float:
+        """Seconds of trailing silence, counted monotonically.
+
+        This grows with every non-speech window and is never reset by a latch
+        release, so the endpointer can read it as a single monotonic signal
+        instead of a counter that jumps back to zero mid-utterance.
+        """
         return self._silence_windows * VAD_WINDOW_SAMPLES / VAD_SAMPLE_RATE
 
     def reset(self) -> None:
         """Clear all carried state (new utterance, or a buffer trim)."""
         self._has_speech = False
+        self._in_speech = False
         self._silence_windows = 0
         self._buffer = np.zeros(0, dtype=np.float32)
+        self._noise.reset()
+        self._peak = 0.0
+        self._p_floor = 0.0
         self._release()
 
     def _release(self) -> None:
@@ -654,7 +873,12 @@ class StreamVAD:
         """Add one audio frame and return whether it counts as speech.
 
         Frames shorter than 512 samples are buffered until a full window is
-        available; the remainder carries over to the next call.
+        available; the remainder carries over to the next call. Each window is
+        scored by the backend, its energy feeds the online noise floor, and the
+        hysteresis thresholds scale with that floor. The first window over
+        ``th_on`` latches ``has_speech``; ``silence_s`` then counts every
+        non-speech window monotonically and is never reset by a latch release,
+        which is what lets the endpointer own the utterance boundary.
         """
         self._buffer = np.concatenate(
             [self._buffer, np.asarray(frame, dtype=np.float32)]
@@ -664,25 +888,34 @@ class StreamVAD:
             window = self._buffer[:VAD_WINDOW_SAMPLES]
             self._buffer = self._buffer[VAD_WINDOW_SAMPLES:]
             prob = self._window_probability(window)
-            if prob >= self.config.threshold:
+            energy = float(np.mean(window.astype(np.float64) ** 2))
+            floor = self._noise.update(energy)
+            # Asymmetric EMA on low-prob frames: the deadband floor rises slowly
+            # under sustained noise and decays once the line quiets down.
+            if prob < self.config.threshold:
+                self._p_floor = min(_P_FLOOR_MAX, 0.95 * self._p_floor + 0.05 * prob)
+            th_on, th_off = adaptive_thresholds(
+                self.config.threshold,
+                self.config.negative_ratio,
+                floor,
+                self.config,
+                self._p_floor,
+            )
+            if prob >= th_on:
                 self._has_speech = True
+                self._in_speech = True
                 self._silence_windows = 0
+                self._peak = max(self._peak, prob)
+                spoken = True
+            elif self._in_speech and prob >= th_off:
+                # Inside the hysteresis band: stay in speech, count no silence.
                 spoken = True
             else:
-                floor = self.config.threshold * self.config.negative_ratio
-                if self._has_speech and prob < floor:
+                self._in_speech = False
+                # Count trailing silence only once the utterance has latched:
+                # before the first speech, silence_s must stay 0.0.
+                if self._has_speech:
                     self._silence_windows += 1
-                    if (
-                        self._silence_windows
-                        * VAD_WINDOW_SAMPLES
-                        / VAD_SAMPLE_RATE
-                        * 1000
-                        >= self.config.min_silence_ms
-                    ):
-                        self._has_speech = False
-                        self._silence_windows = 0
-                elif not self._has_speech:
-                    self._silence_windows = 0
         return spoken
 
     def _window_probability(self, window: np.ndarray) -> float:

@@ -12,8 +12,12 @@ Endpoints
     Readiness probe reporting the real model state.
 ``GET  /metrics``
     Counters plus a realtime factor.
+``WS   /v1/realtime``
+    OpenAI Realtime transcription: two-way config negotiation
+    (``session.created`` / ``session.update`` / ``session.updated``), buffered
+    audio append/commit/clear, and per-utterance transcription events.
 ``WS   /v1/audio/transcriptions/stream``
-    Raw audio in, JSON transcription events out.
+    Deprecated raw-binary shim: audio in, JSON transcription events out.
 ``GET  /samples``, ``GET /samples/{filename}``
     The bundled sample audio for demos.
 """
@@ -26,10 +30,12 @@ import contextlib
 import hmac
 import json
 import logging
+import secrets
 import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -53,13 +59,21 @@ from .audio import (
     AudioDecodeError,
     Segment,
     decode_audio_bytes,
+    decode_g711,
     to_16k_mono,
 )
 from .config import CheckpointIdentity, Settings, auto_tune, normalize_language
 from .core import EngineBusyError
 from .engine import EngineNotReady, StreamEvent, TranscriptionEngine
 from .formats import MEDIA_TYPES, merge_segments_by_sentence, render
-from .schemas import APIError, TranscriptionParams, parse_transcription_form
+from .schemas import (
+    APIError,
+    RealtimeSessionConfig,
+    TranscriptionParams,
+    parse_session_update,
+    parse_transcription_form,
+)
+from .vad import VadConfig
 
 logger = logging.getLogger("quan_asr")
 
@@ -587,45 +601,33 @@ async def transcribe(
     response_format: str = Form(default="json"),
     temperature: float = Form(default=0.0),
     stream: bool = Form(default=False),
-    stream_partials: bool = Form(default=True),
 ) -> Response:
     """Transcribe an audio file.
 
-    All documented OpenAI parameters are accepted. ``prompt`` and ``temperature``
-    are validated but cannot influence a single-pass CTC model. ``stream=true``
-    switches the response to Server-Sent Events. The extensions this server adds
-    (``stream_partials``, ``left_chunks``, ``use_lm``, ``beam_width``,
-    ``chunk_seconds``, ``diarize``) are documented in the README.
+    Only OpenAI's own parameters are accepted: ``file``, ``model``,
+    ``language``, ``prompt``, ``response_format``, ``temperature``,
+    ``timestamp_granularities[]``, ``stream`` and ``chunking_strategy``.
+    Unknown form keys are silently ignored, the way OpenAI's API tolerates
+    extra fields. Internal model knobs are deployment settings, not request
+    fields: negotiate them per session on ``/v1/realtime`` instead.
+    ``stream=true`` switches the response to Server-Sent Events.
     """
     # The File/Form declarations have already parsed the multipart body; the
     # shared validator turns it into OpenAI-shaped errors for everything else.
     form = await request.form()
     params = parse_transcription_form(form)
 
-    # Support stream flag from Form, URL Query params (e.g. ?stream=true / ?enable_streaming=true)
+    # ``stream`` may also arrive as a URL query parameter (cURL users put it
+    # in the URL; GPUStack forwards the body field).
     query_stream = request.query_params.get("stream", "").strip().lower() in (
         "true",
         "1",
         "yes",
         "on",
-    ) or request.query_params.get("enable_streaming", "").strip().lower() in (
-        "true",
-        "1",
-        "yes",
-        "on",
     )
-    form_stream = False
-    if form.get("enable_streaming") not in (None, ""):
-        form_stream = str(form.get("enable_streaming")).strip().lower() in (
-            "true",
-            "1",
-            "yes",
-            "on",
-        )
 
     # The typed declarations are authoritative for the fields they cover.
-    params.streaming = bool(stream) or params.streaming or query_stream or form_stream
-    params.streaming_partials = bool(stream_partials)
+    params.streaming = bool(stream) or params.streaming or query_stream
     params.response_format = (
         (
             response_format
@@ -704,11 +706,8 @@ async def transcribe(
                 engine.transcribe_job,
                 wav,
                 streaming=False,
-                left_chunks=params.left_chunks,
-                chunk_seconds=params.chunk_seconds,
-                use_lm=params.use_lm,
-                beam_width=params.beam_width,
                 word_ts=params.wants_words,
+                vad_override=_vad_override(params),
             )
         except EngineBusyError as exc:
             # The decode queue is full. Refusing fast is the point of
@@ -735,7 +734,6 @@ async def transcribe(
                 submission,
                 wav,
                 offsets,
-                diarize=params.diarize,
             )
         except asyncio.CancelledError:
             # The client went away: drop the queued pieces instead of decoding
@@ -758,14 +756,43 @@ async def transcribe(
         language=_language_of(params),
         duration=duration,
         model=model_name,
-        diarize=bool(params.diarize)
-        if params.diarize is not None
-        else settings.diarization_enabled,
+        diarize=settings.diarization_enabled,
     )
     media_type = MEDIA_TYPES[params.response_format]
     if params.response_format in ("text", "srt", "vtt"):
         return PlainTextResponse(body, media_type=media_type)
     return Response(content=body, media_type=media_type)
+
+
+def _vad_override(params: TranscriptionParams) -> VadConfig | None:
+    """The per-request VAD from ``chunking_strategy``, or ``None`` for auto.
+
+    ``"auto"`` (or an omitted field) runs the Stage 1 adaptive pipeline with
+    the deployment's settings. A ``server_vad`` object becomes a fresh
+    :class:`VadConfig` for this request only: the engine borrows the pooled
+    stateful VAD session and never mutates the global settings, so two
+    concurrent requests with different strategies stay isolated.
+    """
+    strategy = params.chunking_strategy
+    if strategy is None or strategy.is_auto:
+        return None
+    base = settings.vad
+    return replace(
+        base,
+        threshold=(
+            strategy.threshold if strategy.threshold is not None else base.threshold
+        ),
+        speech_pad_ms=(
+            strategy.prefix_padding_ms
+            if strategy.prefix_padding_ms is not None
+            else base.speech_pad_ms
+        ),
+        min_silence_ms=(
+            strategy.silence_duration_ms
+            if strategy.silence_duration_ms is not None
+            else base.min_silence_ms
+        ),
+    )
 
 
 def _event_payload(event: StreamEvent) -> dict[str, Any]:
@@ -816,9 +843,6 @@ def _streaming_response(
                 "language": _language_of(params),
                 "sample_rate": SAMPLE_RATE,
                 "step_seconds": settings.stream_step_seconds,
-                "left_chunks": params.left_chunks,
-                "use_lm": params.use_lm,
-                "beam_width": params.beam_width or settings.beam_width,
             }
         )
 
@@ -829,18 +853,9 @@ def _streaming_response(
                 asyncio.run_coroutine_threadsafe(queue.put(payload), loop).result()
 
             try:
-                for event in engine.iter_stream(
-                    wav,
-                    left_chunks=params.left_chunks,
-                    chunk_seconds=params.chunk_seconds,
-                    use_lm=params.use_lm,
-                    beam_width=params.beam_width,
-                    diarize=params.diarize,
-                ):
+                for event in engine.iter_stream(wav):
                     if stop.is_set():
                         break
-                    if event.kind == "partial" and not params.streaming_partials:
-                        continue
                     emit(_event_payload(event))
             except Exception as exc:
                 logger.exception("streaming decode failed")
@@ -910,30 +925,21 @@ def _streaming_response(
 
 @app.websocket("/v1/audio/transcriptions/stream")
 async def transcribe_stream(websocket: WebSocket) -> None:
-    """Live transcription over a WebSocket.
+    """Deprecated raw-binary live shim; negotiate config on ``/v1/realtime``.
 
     The client sends binary audio frames and optional text control messages
     (``stop``, ``flush`` or ``eof`` to finish; ``ping``). Each binary frame goes
     to the streaming decoder, and every event it produces is returned as JSON.
 
-    Query parameters:
-
-    ``format``
-        ``f32`` (default) for little-endian float32 samples in ``[-1, 1]``, or
-        ``pcm16`` for signed 16-bit samples.
-    ``left_chunks``
-        Past 0.48 s chunks the reader may attend to. Higher is more accurate but
-        less "live". Omit for the server default.
-    ``use_lm``
-        ``true`` to force KenLM beam search, ``false`` to force greedy decoding.
-        Omit for the server default.
-    ``beam_width``
-        Beams kept by the beam search. Omit for the server default.
-    ``diarize`` / ``speaker_labels``
-        ``true`` to label finished utterances with a speaker id.
-    ``api_key``
-        Accepted as an alternative to the ``Authorization`` header.
+    This route carries no custom knobs: the only query parameters are ``format``
+    (``f32`` default, or ``pcm16``) and ``api_key``. Everything configurable —
+    turn detection, audio format, language — is negotiated per session on
+    ``/v1/realtime`` instead.
     """
+    logger.warning(
+        "/v1/audio/transcriptions/stream is deprecated; use /v1/realtime for "
+        "live transcription with session negotiation"
+    )
     await websocket.accept()
     logger.info("ws session open: %s", websocket.url.path)
 
@@ -989,70 +995,8 @@ async def transcribe_stream(websocket: WebSocket) -> None:
         await websocket.close(code=4400)
         return
 
-    left_chunks: int | None = settings.left_chunks
-    raw_left = websocket.query_params.get("left_chunks")
-    if raw_left not in (None, ""):
-        try:
-            left_chunks = max(0, int(raw_left))
-        except ValueError:
-            await websocket.send_json(
-                {
-                    "type": "error",
-                    "error": {
-                        "message": "left_chunks must be an integer",
-                        "type": "invalid_request_error",
-                    },
-                }
-            )
-            await websocket.close(code=4400)
-            return
-
-    raw_use_lm = websocket.query_params.get("use_lm")
-    use_lm: bool | None = None
-    if raw_use_lm not in (None, ""):
-        use_lm = raw_use_lm.strip().lower() in {"1", "true", "yes", "on"}
-    if use_lm and not settings.supports_lm:
-        await websocket.send_json(
-            {
-                "type": "error",
-                "error": {
-                    "message": "no KenLM model is loaded; start the server with "
-                    "USE_LM=true or set LM_PATH to a local KenLM model",
-                    "type": "server_error",
-                },
-            }
-        )
-        await websocket.close(code=1011)
-        return
-
-    beam_width: int | None = None
-    raw_beam = websocket.query_params.get("beam_width")
-    if raw_beam not in (None, ""):
-        try:
-            beam_width = max(1, int(raw_beam))
-        except ValueError:
-            await websocket.send_json(
-                {
-                    "type": "error",
-                    "error": {
-                        "message": "beam_width must be an integer",
-                        "type": "invalid_request_error",
-                    },
-                }
-            )
-            await websocket.close(code=4400)
-            return
-
-    diarize: bool | None = None
-    for key in ("diarize", "speaker_labels"):
-        raw = websocket.query_params.get(key)
-        if raw not in (None, ""):
-            diarize = raw.strip().lower() in {"1", "true", "yes", "on"}
-
     try:
-        live = await run_in_threadpool(
-            engine.new_live_session, left_chunks, None, use_lm, beam_width, diarize
-        )
+        live = await run_in_threadpool(engine.new_live_session)
     except EngineNotReady as exc:
         await websocket.send_json(
             {"type": "error", "error": {"message": str(exc), "type": "server_error"}}
@@ -1094,16 +1038,8 @@ async def transcribe_stream(websocket: WebSocket) -> None:
         {
             "type": "session.created",
             "model": settings.served_model_name,
-            "language": "vi",
             "format": sample_format,
             "sample_rate": SAMPLE_RATE,
-            "step_seconds": settings.stream_step_seconds,
-            "left_chunks": left_chunks,
-            "use_lm": use_lm if use_lm is not None else settings.supports_lm,
-            "beam_width": beam_width or settings.beam_width,
-            "diarize": bool(diarize)
-            if diarize is not None
-            else settings.diarization_enabled,
         }
     )
     _live_sockets.add(websocket)
@@ -1214,12 +1150,14 @@ async def transcribe_stream(websocket: WebSocket) -> None:
             await websocket.close()
 
 
-def _realtime_samples(audio_b64: str, input_sr: int) -> np.ndarray:
+def _realtime_samples(audio_b64: str, encoding: str, input_sr: int) -> np.ndarray:
     """Decode one ``input_audio_buffer.append`` payload to float32 at 16 kHz.
 
-    The audio is base64 PCM16 little-endian. When the client declares a sample
-    rate other than the model's 16 kHz, resample so the decoder hears the right
-    pitch. Empty or undecodable input yields an empty array, never an error.
+    The audio is base64-encoded in the session's ``input_audio_format``:
+    ``pcm16`` (little-endian signed 16-bit), ``g711_ulaw`` or ``g711_alaw``
+    (8 kHz telephony companding). When the client declares a sample rate other
+    than the model's 16 kHz, resample so the decoder hears the right pitch.
+    Empty or undecodable input yields an empty array, never an error.
     """
     if not audio_b64:
         return np.zeros(0, dtype=np.float32)
@@ -1229,23 +1167,86 @@ def _realtime_samples(audio_b64: str, input_sr: int) -> np.ndarray:
         return np.zeros(0, dtype=np.float32)
     if not raw:
         return np.zeros(0, dtype=np.float32)
-    usable = len(raw) - (len(raw) % 2)
-    samples = np.frombuffer(raw[:usable], dtype="<i2").astype(np.float32) / 32768.0
+    if encoding == "pcm16":
+        usable = len(raw) - (len(raw) % 2)
+        samples = np.frombuffer(raw[:usable], dtype="<i2").astype(np.float32) / 32768.0
+    else:
+        samples = decode_g711(raw, encoding)
     if input_sr != SAMPLE_RATE:
         samples = to_16k_mono(samples, input_sr)
     return samples
 
 
+def _realtime_raw_samples(payload: bytes, encoding: str, input_sr: int) -> np.ndarray:
+    """Decode a raw binary WebSocket frame in the session's audio encoding."""
+    if not payload:
+        return np.zeros(0, dtype=np.float32)
+    if encoding == "pcm16":
+        usable = len(payload) - (len(payload) % 2)
+        samples = np.frombuffer(payload[:usable], dtype="<i2").astype(np.float32)
+        samples /= 32768.0
+    else:
+        samples = decode_g711(payload, encoding)
+    if input_sr != SAMPLE_RATE:
+        samples = to_16k_mono(samples, input_sr)
+    return samples
+
+
+def _session_vad_config(config: RealtimeSessionConfig) -> VadConfig | None:
+    """The negotiated turn detection as a per-session :class:`VadConfig`.
+
+    Built from the session's resolved settings on top of the deployment's VAD
+    defaults, so two sessions negotiating different thresholds never share a
+    config object and neither touches the global ``settings``.
+    """
+    if config.turn_detection is None:
+        return None
+    detection = config.turn_detection
+    base = settings.vad
+    return replace(
+        base,
+        threshold=detection.threshold,
+        speech_pad_ms=detection.prefix_padding_ms,
+        min_silence_ms=detection.silence_duration_ms,
+    )
+
+
+def _incremental_delta(sent: str, text: str) -> str:
+    """The part of ``text`` that extends the already-sent prefix ``sent``.
+
+    Realtime partials are cumulative: every event carries the whole utterance
+    so far. Clients concatenate deltas, so each delta must carry only the new
+    suffix, or the transcript duplicates. When a partial revises the prefix
+    instead of extending it (rare: a corrected decode), the whole text goes out
+    again so the client's view stays correct.
+    """
+    if not sent:
+        return text
+    if text.startswith(sent):
+        return text[len(sent) :]
+    return text
+
+
 @app.websocket("/v1/realtime")
 async def realtime(websocket: WebSocket) -> None:
-    """OpenAI ``/v1/realtime`` compatibility layer over the live decoder.
+    """OpenAI Realtime transcription endpoint with two-way config negotiation.
 
-    The control plane maps onto the existing streaming engine: ``session.update``
-    configures the session, ``input_audio_buffer.append`` carries base64 PCM16
-    audio, and ``input_audio_buffer.commit`` flushes the utterance. The server
-    emits ``input_audio_buffer.speech_started`` and ``speech_stopped`` around an
-    utterance and ``conversation.item.input_audio_transcription.completed`` with
-    the final text. The transcript is the model's native output, unchanged.
+    On connect the server emits ``session.created`` with the full effective
+    config. The client may send ``session.update`` (or ``transcription_session.
+    update``, flat or nested ``session.audio.input.*`` shape) at any time to
+    negotiate ``input_audio_format``, ``input_audio_transcription`` and
+    ``turn_detection``; the server applies the change to this connection only
+    and answers ``session.updated`` with the resolved config. Invalid updates
+    emit an ``error`` event without closing the socket.
+
+    Audio flows through ``input_audio_buffer.append`` (base64, or raw binary
+    frames), decoded and resampled off the event loop. ``input_audio_buffer.
+    commit`` ends the current utterance and keeps the session open for the next
+    turn; ``input_audio_buffer.clear`` discards buffered audio and resets the
+    decode window. Every utterance carries one consistent ``item_id`` across
+    ``speech_started``, ``speech_stopped``, ``committed``, the transcription
+    deltas and ``completed``. The transcript is the model's native output,
+    unchanged.
     """
     await websocket.accept()
     logger.info("ws session open: %s", websocket.url.path)
@@ -1301,9 +1302,20 @@ async def realtime(websocket: WebSocket) -> None:
         await websocket.close(code=1013)
         return
 
+    config = RealtimeSessionConfig(
+        session_id=f"sess_{secrets.token_hex(8)}",
+        model=settings.served_model_name,
+    )
     try:
         live = await run_in_threadpool(
-            engine.new_live_session, None, None, None, None, None
+            engine.new_live_session,
+            None,
+            None,
+            None,
+            None,
+            None,
+            vad_config=_session_vad_config(config),
+            manual_commit=config.turn_detection is None,
         )
     except EngineNotReady as exc:
         await websocket.send_json(
@@ -1313,8 +1325,10 @@ async def realtime(websocket: WebSocket) -> None:
         return
 
     _live_sockets.add(websocket)
-    input_sr = SAMPLE_RATE
-    speech = {"started": False}
+    #: Per-utterance realtime state: whether speech has latched, the one
+    #: ``item_id`` every event of this utterance carries, and the partial text
+    #: already sent as deltas (so each delta carries only the new suffix).
+    state = {"started": False, "item_id": None, "delta_sent": ""}
 
     async def emit(payload: dict[str, Any]) -> None:
         await websocket.send_json(payload)
@@ -1339,46 +1353,51 @@ async def realtime(websocket: WebSocket) -> None:
             return
         for event in events:
             if event.kind == "partial":
-                if not speech["started"]:
-                    speech["started"] = True
+                if not state["started"]:
+                    state["started"] = True
+                    state["item_id"] = f"item_{secrets.token_hex(6)}"
+                    state["delta_sent"] = ""
                     await emit(
                         {
                             "type": "input_audio_buffer.speech_started",
                             "audio_start_ms": round(event.start * 1000),
+                            "item_id": state["item_id"],
                         }
                     )
-                await emit(
-                    {
-                        "type": "conversation.item.input_audio_transcription.delta",
-                        "delta": event.text,
-                    }
-                )
+                delta = _incremental_delta(state["delta_sent"], event.text)
+                state["delta_sent"] = event.text
+                if delta:
+                    await emit(
+                        {
+                            "type": "conversation.item.input_audio_transcription.delta",
+                            "item_id": state["item_id"],
+                            "delta": delta,
+                        }
+                    )
             elif event.kind == "final":
-                if speech["started"]:
-                    speech["started"] = False
+                item_id = state["item_id"] or f"item_{secrets.token_hex(6)}"
+                if state["started"]:
+                    state["started"] = False
                     await emit(
                         {
                             "type": "input_audio_buffer.speech_stopped",
                             "audio_end_ms": round(event.end * 1000),
+                            "item_id": item_id,
                         }
                     )
                 await emit(
                     {
                         "type": "conversation.item.input_audio_transcription.completed",
+                        "item_id": item_id,
                         "transcript": event.text,
                     }
                 )
+                # The utterance is done: drop its item so the next one starts
+                # fresh and clients never merge two utterances into one item.
+                state["item_id"] = None
+                state["delta_sent"] = ""
 
-    await emit(
-        {
-            "type": "session.created",
-            "session": {
-                "model": settings.served_model_name,
-                "modalities": ["text"],
-                "input_audio_format": {"type": "audio/pcm", "encoding": "pcm16"},
-            },
-        }
-    )
+    await emit({"type": "session.created", "session": config.session_payload()})
 
     try:
         while True:
@@ -1402,28 +1421,84 @@ async def realtime(websocket: WebSocket) -> None:
                     )
                     continue
                 mtype = msg.get("type", "")
-                if mtype == "session.update":
-                    session = msg.get("session") or {}
-                    fmt = session.get("input_audio_format") or {}
-                    if isinstance(fmt, dict) and fmt.get("sample_rate"):
-                        input_sr = int(fmt["sample_rate"])
-                    await emit({"type": "session.updated", "session": session})
-                elif mtype == "input_audio_buffer.append":
-                    samples = _realtime_samples(msg.get("audio", ""), input_sr)
-                    await feed(samples)
-                elif mtype == "input_audio_buffer.commit":
-                    final = await run_in_threadpool(live.flush)
-                    if final:
-                        if speech["started"]:
-                            speech["started"] = False
-                            await emit({"type": "input_audio_buffer.speech_stopped"})
+                if mtype in ("session.update", "transcription_session.update"):
+                    try:
+                        config = parse_session_update(msg.get("session") or {}, config)
+                    except APIError as exc:
+                        # Invalid negotiation: tell the client, keep the socket
+                        # and the previous config intact.
                         await emit(
                             {
-                                "type": "conversation.item.input_audio_transcription.completed",
-                                "transcript": final,
+                                "type": "error",
+                                "error": {
+                                    "type": "invalid_request_error",
+                                    "code": exc.code or "invalid_value",
+                                    "param": exc.param,
+                                    "message": exc.message,
+                                },
                             }
                         )
-                elif mtype in {"response.create", "input_audio_buffer.clear"}:
+                        continue
+                    await run_in_threadpool(
+                        live.update_config,
+                        threshold=(
+                            config.turn_detection.threshold
+                            if config.turn_detection
+                            else None
+                        ),
+                        prefix_padding_ms=(
+                            config.turn_detection.prefix_padding_ms
+                            if config.turn_detection
+                            else None
+                        ),
+                        silence_duration_ms=(
+                            config.turn_detection.silence_duration_ms
+                            if config.turn_detection
+                            else None
+                        ),
+                        manual_commit=config.turn_detection is None,
+                    )
+                    await emit(
+                        {
+                            "type": "session.updated",
+                            "session": config.session_payload(),
+                        }
+                    )
+                elif mtype == "input_audio_buffer.append":
+                    samples = await run_in_threadpool(
+                        _realtime_samples,
+                        msg.get("audio", ""),
+                        config.audio_encoding,
+                        config.sample_rate,
+                    )
+                    await feed(samples)
+                elif mtype == "input_audio_buffer.commit":
+                    final = await run_in_threadpool(live.commit)
+                    item_id = state["item_id"] or f"item_{secrets.token_hex(6)}"
+                    state["started"] = False
+                    await emit(
+                        {"type": "input_audio_buffer.committed", "item_id": item_id}
+                    )
+                    await emit(
+                        {
+                            "type": "conversation.item.input_audio_transcription.completed",
+                            "item_id": item_id,
+                            "transcript": final,
+                        }
+                    )
+                    # The utterance is done: drop its item and sent-prefix so
+                    # the next one starts fresh.
+                    state["item_id"] = None
+                    state["delta_sent"] = ""
+                elif mtype == "input_audio_buffer.clear":
+                    # Actually drop the buffered audio and reset the window;
+                    # the next commit sees only audio appended after this.
+                    await run_in_threadpool(live.clear)
+                    state["started"] = False
+                    state["item_id"] = None
+                    state["delta_sent"] = ""
+                    await emit({"type": "input_audio_buffer.cleared"})
+                elif mtype in ("response.create", "response.cancel"):
                     # No-ops for a pure STT session; acknowledged so a Realtime
                     # client's control flow does not stall.
                     await emit({"type": "response.created", "response": {}})
@@ -1441,8 +1516,11 @@ async def realtime(websocket: WebSocket) -> None:
 
             payload = message.get("bytes")
             if payload:
-                samples = (
-                    np.frombuffer(payload, dtype="<i2").astype(np.float32) / 32768.0
+                samples = await run_in_threadpool(
+                    _realtime_raw_samples,
+                    payload,
+                    config.audio_encoding,
+                    config.sample_rate,
                 )
                 await feed(samples)
 

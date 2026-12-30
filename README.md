@@ -24,9 +24,13 @@ recognises Vietnamese and English code-switching.
 
 - `POST /v1/audio/transcriptions`, buffered and SSE-streaming, with `text`,
   `json`, `verbose_json`, `srt` and `vtt` output formats and segment or word
-  timestamps.
-- WebSocket live streaming at `GET /v1/audio/transcriptions/stream`, plus an
-  OpenAI Realtime compatibility layer at `GET /v1/realtime`.
+  timestamps, plus OpenAI `chunking_strategy` (`"auto"` or a `server_vad`
+  object applied per request).
+- OpenAI Realtime transcription at `WS /v1/realtime`: two-way session
+  negotiation (`session.created` / `session.update` / `session.updated`),
+  `pcm16` and G.711 audio, server VAD or manual commit, multi-turn buffers.
+  The raw-binary `GET /v1/audio/transcriptions/stream` socket stays as a
+  deprecated shim.
 - `GET /v1/models`, `/health`, `/ready`, `/metrics`.
 - VAD on by default: skips silence, cuts pieces on real pauses.
 - 4-gram KenLM beam search on by default for lower word error rate.
@@ -90,8 +94,8 @@ variables.
 | Route | Purpose |
 |-------|---------|
 | `POST /v1/audio/transcriptions` | Buffered or SSE transcription (multipart) |
-| `GET /v1/audio/transcriptions/stream` | WebSocket live streaming |
-| `GET /v1/realtime` | OpenAI Realtime compatibility WebSocket |
+| `WS /v1/realtime` | OpenAI Realtime transcription with session negotiation |
+| `GET /v1/audio/transcriptions/stream` | Deprecated raw-binary WebSocket shim |
 | `GET /v1/models` | Model list and one model's details |
 | `GET /health`, `/ready`, `/live` | Liveness and readiness probes |
 | `GET /metrics` | Prometheus metrics |

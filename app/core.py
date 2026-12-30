@@ -806,7 +806,14 @@ class EngineCore:
 
         decode_steps = [step for step in steps if step.window is not None]
         if decode_steps and self._run_forward is not None:
-            wavs = [step.window for step in decode_steps]
+            wavs = [
+                (
+                    step.session.forward_window(step.window)
+                    if hasattr(step.session, "forward_window")
+                    else step.window
+                )
+                for step in decode_steps
+            ]
             started = time.monotonic()
             try:
                 logits, lens = self._run_forward(

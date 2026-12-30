@@ -1,21 +1,21 @@
 """Measure the live WebSocket path the way a call center drives it.
 
-Feeds a real recording at real-time pace over ``/v1/audio/transcriptions/stream``
-and reports what an agent feels: time to first partial (TTFT), per-step decode
-latency (p50/p95), and the wall-clock speed of the live session (RTFx). With
-``--streams N`` it runs N concurrent sessions to show what the worker holds
-under load.
+Feeds a real recording at real-time pace over ``/v1/realtime`` (the OpenAI
+Realtime transcription endpoint) and reports what an agent feels: time to
+first partial (TTFT), per-step decode latency (p50/p95), and the wall-clock
+speed of the live session (RTFx). With ``--streams N`` it runs N concurrent
+sessions to show what the worker holds under load.
 
-    .venv-test/bin/python scripts/rt_probe.py --url ws://host/v1/audio/transcriptions/stream --api-key K --file sales.mp3 --streams 8
+    .venv-test/bin/python scripts/rt_probe.py --url ws://host/v1/realtime --api-key K --file sales.mp3 --streams 8
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
 import statistics
-import struct
 import time
 
 import numpy as np
@@ -24,6 +24,11 @@ import websockets
 
 SAMPLE_RATE = 16000
 STEP = int(0.48 * SAMPLE_RATE)
+#: Event types that carry transcript text.
+TEXT_EVENTS = (
+    "conversation.item.input_audio_transcription.delta",
+    "conversation.item.input_audio_transcription.completed",
+)
 
 
 def load_audio(path: str) -> np.ndarray:
@@ -51,40 +56,69 @@ async def one_stream(
     step_times: list[float] = []
     ttft: float | None = None
     first_text = ""
+    final = ""
     async with websockets.connect(url, additional_headers=headers) as ws:
         await ws.recv()  # session.created
+        # Negotiate the session the way an OpenAI Realtime client does.
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "session.update",
+                    "session": {
+                        "turn_detection": {
+                            "type": "server_vad",
+                            "threshold": 0.5,
+                            "prefix_padding_ms": 300,
+                            "silence_duration_ms": 800,
+                        }
+                    },
+                }
+            )
+        )
+        await ws.recv()  # session.updated
         start = time.monotonic()
         for offset in range(0, len(samples), STEP):
             block = samples[offset : offset + STEP]
+            pcm = np.clip(block * 32767.0, -32768, 32767).astype(np.int16)
+            audio = base64.b64encode(pcm.tobytes()).decode()
             sent = time.monotonic()
-            await ws.send(struct.pack(f"<{len(block)}f", *block))
+            await ws.send(
+                json.dumps({"type": "input_audio_buffer.append", "audio": audio})
+            )
             try:
-                msg = await asyncio.wait_for(ws.recv(), timeout=5.0)
-                event = json.loads(msg)
-                step_times.append(time.monotonic() - sent)
-                if ttft is None and event["type"] in (
-                    "transcript.text.delta",
-                    "transcript.text.segment",
-                ):
-                    ttft = time.monotonic() - start
-                    first_text = event.get("text", "")
+                # One append can produce several events; read until this step's
+                # text lands (or the step simply produced nothing yet).
+                while True:
+                    msg = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                    event = json.loads(msg)
+                    etype = event["type"]
+                    if etype in TEXT_EVENTS:
+                        step_times.append(time.monotonic() - sent)
+                        if ttft is None:
+                            ttft = time.monotonic() - start
+                            first_text = event.get("delta") or event.get(
+                                "transcript", ""
+                            )
+                        if etype.endswith("completed"):
+                            final = event.get("transcript", "")
+                        break
+                    if etype == "error":
+                        step_times.append(time.monotonic() - sent)
+                        break
             except TimeoutError:
                 step_times.append(time.monotonic() - sent)
             elapsed = time.monotonic() - sent
             if elapsed < 0.48:
                 await asyncio.sleep(0.48 - elapsed)
-        await ws.send("stop")
-        final = ""
+        await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
         while True:
             try:
                 msg = await asyncio.wait_for(ws.recv(), timeout=30.0)
             except TimeoutError:
                 break
             event = json.loads(msg)
-            if event["type"] == "transcript.text.done":
-                final = event.get("text", "")
-            if event["type"] == "session.closed":
-                break
+            if event["type"] == "conversation.item.input_audio_transcription.completed":
+                final = event.get("transcript", "") or final
     results.append(
         {
             "index": index,
@@ -132,7 +166,7 @@ async def main() -> int:
     if steps:
         print(
             f"step p50={pct(steps, 0.5) * 1000:.0f}ms p95={pct(steps, 0.95) * 1000:.0f}ms "
-            f"max={max(steps) * 1000:.0f}ms"
+            f"max={pct(steps, 1.0) * 1000:.0f}ms"
         )
     print(
         f"live RTFx={audio * len(results) / wall:.2f} (audio seconds per wall second)"

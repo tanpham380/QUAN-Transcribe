@@ -328,11 +328,23 @@ def test_parse_auto_language_is_none():
         ("temperature", "5", "temperature"),
         ("temperature", "warm", "temperature"),
         ("stream", "maybe", "stream"),
-        ("left_chunks", "-1", "left_chunks"),
-        ("beam_width", "0", "beam_width"),
-        ("beam_width", "9999", "beam_width"),
-        ("chunk_seconds", "0.01", "chunk_seconds"),
-        ("chunk_seconds", "9999", "chunk_seconds"),
+        ("chunking_strategy", "not json", "chunking_strategy"),
+        ("chunking_strategy", '{"type":"client_vad"}', "chunking_strategy"),
+        (
+            "chunking_strategy",
+            '{"type":"server_vad","threshold":1.5}',
+            "chunking_strategy.threshold",
+        ),
+        (
+            "chunking_strategy",
+            '{"type":"server_vad","prefix_padding_ms":9000}',
+            "chunking_strategy.prefix_padding_ms",
+        ),
+        (
+            "chunking_strategy",
+            '{"type":"server_vad","silence_duration_ms":10}',
+            "chunking_strategy.silence_duration_ms",
+        ),
     ],
 )
 def test_parse_rejects_out_of_range(field, value, param):
@@ -360,7 +372,9 @@ def test_parse_accepts_timestamps_with_verbose_json():
     assert params.timestamp_granularities == ["segment"]
 
 
-def test_parse_reads_the_extensions():
+def test_parse_ignores_unknown_custom_fields():
+    # OpenAI tolerates extra form fields: legacy custom knobs must not raise
+    # and must not land on the params object.
     params = parse_transcription_form(
         _Form(
             {
@@ -371,15 +385,51 @@ def test_parse_reads_the_extensions():
                 "use_lm": "true",
                 "beam_width": "8",
                 "chunk_seconds": "12.5",
+                "diarize": "true",
+                "speaker_labels": "true",
             }
         )
     )
     assert params.streaming is True
-    assert params.streaming_partials is False
-    assert params.left_chunks == 0
-    assert params.use_lm is True
-    assert params.beam_width == 8
-    assert params.chunk_seconds == 12.5
+    assert not hasattr(params, "left_chunks")
+    assert not hasattr(params, "use_lm")
+    assert not hasattr(params, "beam_width")
+    assert not hasattr(params, "chunk_seconds")
+    assert not hasattr(params, "diarize")
+    assert not hasattr(params, "streaming_partials")
+
+
+def test_parse_chunking_strategy_auto():
+    params = parse_transcription_form(
+        _Form({"file": object(), "chunking_strategy": "auto"})
+    )
+    assert params.chunking_strategy is not None
+    assert params.chunking_strategy.is_auto
+
+    # Omitted means auto too.
+    params = parse_transcription_form(_Form({"file": object()}))
+    assert params.chunking_strategy is None
+
+
+def test_parse_chunking_strategy_server_vad():
+    params = parse_transcription_form(
+        _Form(
+            {
+                "file": object(),
+                "chunking_strategy": (
+                    '{"type":"server_vad","threshold":0.65,'
+                    '"prefix_padding_ms":350,"silence_duration_ms":600}'
+                ),
+            }
+        )
+    )
+    strategy = params.chunking_strategy
+    assert strategy is not None
+    assert not strategy.is_auto
+    assert strategy.type == "server_vad"
+    assert strategy.threshold == 0.65
+    assert strategy.prefix_padding_ms == 350
+    assert strategy.silence_duration_ms == 600
 
 
 def test_api_error_payload_shape():
@@ -491,6 +541,98 @@ def test_per_request_beam_width_overrides_the_default():
     engine._asr = stub
     engine.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), beam_width=8)
     assert stub.lm_decoder.calls[-1] == 8
+
+
+def test_frame_confidences_and_leading_word_confidence():
+    from app.engine import _frame_confidences, _leading_word_confidence
+
+    # (T, V) log-probs: frames 0-1 strongly unit 1, frames 2-3 weakly unit 2.
+    lp = np.array(
+        [
+            [-10.0, 0.0, -10.0],
+            [-10.0, 0.0, -10.0],
+            [-10.0, -10.0, -2.0],
+            [-10.0, -10.0, -2.0],
+        ],
+        dtype=np.float32,
+    )
+    conf = _frame_confidences(lp)
+    assert conf[0] == pytest.approx(1.0)  # exp(0.0)
+    assert conf[2] == pytest.approx(float(np.exp(-2.0)))
+    argmax = lp.argmax(-1)
+    # The leading word (unit 1) is the high-confidence opening run.
+    assert _leading_word_confidence(argmax, lp) == pytest.approx(1.0)
+
+
+def _gate_asr(lp_rows):
+    """A stub whose forward returns fixed log-probs and maps units to words."""
+
+    class Asr:
+        device = "cpu"
+        lm_decoder = None
+        model = type("M", (), {"cfg": type("C", (), {"chunk_frames": 12})})()
+
+        def _forward(self, wavs, streaming, left_chunks):
+            lp = np.array(lp_rows, dtype=np.float32)
+            return np.stack([lp] * len(wavs)), np.array([len(lp_rows)] * len(wavs))
+
+        def decode_units(self, ids):
+            return " ".join({1: "alo", 2: "call"}.get(i, "") for i in ids).strip()
+
+    return Asr()
+
+
+def test_confidence_gated_lm_falls_back_to_greedy():
+    engine = _engine(use_lm=True)
+    # Leading word high-confidence, trailing word low-confidence.
+    stub = _gate_asr(
+        [
+            [-10.0, 0.0, -10.0],
+            [-10.0, 0.0, -10.0],
+            [-10.0, -10.0, -2.0],
+            [-10.0, -10.0, -2.0],
+        ]
+    )
+
+    class Decoder:
+        alpha = 0.3
+        beta = 1.0
+
+        def decode(self, log_probs, beam_width):
+            return [2]  # beam search drops the opening word "alo"
+
+    stub.lm_decoder = Decoder()
+    engine._asr = stub
+    segments = engine.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32))
+    # The opening word is acoustically stronger than average, so the greedy
+    # read wins over the beam that dropped it.
+    assert segments[0].text == "alo call"
+
+
+def test_confidence_gate_keeps_beam_when_leading_is_weak():
+    engine = _engine(use_lm=True)
+    # Leading word low-confidence, trailing word high-confidence.
+    stub = _gate_asr(
+        [
+            [-10.0, -2.0, -10.0],
+            [-10.0, -2.0, -10.0],
+            [-10.0, -10.0, 0.0],
+            [-10.0, -10.0, 0.0],
+        ]
+    )
+
+    class Decoder:
+        alpha = 0.3
+        beta = 1.0
+
+        def decode(self, log_probs, beam_width):
+            return [2]  # beam says "call"
+
+    stub.lm_decoder = Decoder()
+    engine._asr = stub
+    segments = engine.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32))
+    # The opening word is weaker than average, so the beam result stands.
+    assert segments[0].text == "call"
 
 
 def test_engine_reports_lm_details():
@@ -1095,6 +1237,8 @@ class FakeEngine:
         self.closed = False
         self.calls: list[dict] = []
         self.diarize_calls: list = []
+        #: Every live session this engine handed out, for isolation assertions.
+        self._live_sessions: list = []
 
     @property
     def is_loaded(self):
@@ -1170,6 +1314,8 @@ class FakeEngine:
         use_lm=None,
         beam_width=None,
         diarize=None,
+        vad_config=None,
+        manual_commit=False,
     ):
         self.calls.append(
             {
@@ -1178,9 +1324,12 @@ class FakeEngine:
                 "use_lm": use_lm,
                 "beam_width": beam_width,
                 "diarize": diarize,
+                "vad_config": vad_config,
+                "manual_commit": manual_commit,
             }
         )
         self._live = FakeLiveSession(self)
+        self._live_sessions.append(self._live)
         return self._live
 
 
@@ -1192,6 +1341,11 @@ class FakeLiveSession:
         self._seen = 0
         #: Every block the server handed this session, for rejoin assertions.
         self.samples: list[np.ndarray] = []
+        #: Mirrors the realtime ``turn_detection: null`` mode: the fake only
+        #: emits a final on commit, never on trailing silence.
+        self.manual_commit = False
+        #: Every ``update_config`` call, for negotiation assertions.
+        self.updates: list[dict] = []
 
     @property
     def partial(self):
@@ -1202,7 +1356,7 @@ class FakeLiveSession:
         self.samples.append(samples)
         self._seen += len(samples)
         self.consumed_seconds = self._seen / SAMPLE_RATE
-        if self._seen >= int(0.48 * SAMPLE_RATE):
+        if self._seen >= int(0.48 * SAMPLE_RATE) and not self.manual_commit:
             text = (
                 self.engine._segments[0].text
                 if getattr(self.engine, "_segments", None)
@@ -1211,9 +1365,29 @@ class FakeLiveSession:
             return [StreamEvent("final", text, 0.0, self.consumed_seconds)]
         return [StreamEvent("partial", "xin", 0.0, self.consumed_seconds)]
 
+    def commit(self):
+        # Like the real commit(): ends the utterance and consumes its window,
+        # but keeps the stream open for the next turn.
+        if self._seen == 0:
+            return ""
+        text = "kết thúc"
+        self._seen = 0
+        self.consumed_seconds = 0.0
+        return text
+
     def flush(self):
         self._closed = True
         return "kết thúc"
+
+    def clear(self):
+        self.samples.clear()
+        self._seen = 0
+        self.consumed_seconds = 0.0
+
+    def update_config(self, **kwargs):
+        self.updates.append(kwargs)
+        if "manual_commit" in kwargs:
+            self.manual_commit = bool(kwargs["manual_commit"])
 
     def close(self):
         self._closed = True
@@ -1373,12 +1547,74 @@ def test_transcribe_verbose_json(client):
     assert body["duration"] > 0
 
 
-def test_transcribe_forwards_extensions(client):
-    _upload(client, left_chunks="2", chunk_seconds="12.5", beam_width="8")
+def test_transcribe_ignores_unknown_custom_fields(client):
+    # OpenAI tolerance: legacy custom fields are silently ignored, never a 400,
+    # and they never reach the engine call.
+    response = _upload(
+        client,
+        left_chunks="2",
+        chunk_seconds="12.5",
+        beam_width="8",
+        use_lm="true",
+        stream_partials="false",
+        diarize="true",
+        speaker_labels="true",
+    )
+    assert response.status_code == 200
+    assert response.json() == {"text": "xin chào"}
     call = client.fake_engine.calls[-1]
-    assert call["left_chunks"] == 2
-    assert call["chunk_seconds"] == 12.5
-    assert call["beam_width"] == 8
+    assert "left_chunks" not in call
+    assert "chunk_seconds" not in call
+    assert "beam_width" not in call
+    assert "use_lm" not in call
+    assert call["vad_override"] is None
+
+
+def test_transcribe_chunking_strategy_auto_runs_the_adaptive_path(client):
+    _upload(client, chunking_strategy="auto")
+    assert client.fake_engine.calls[-1]["vad_override"] is None
+
+
+def test_transcribe_chunking_strategy_server_vad_applies_to_this_request(client):
+    from app import server
+
+    strategy = (
+        '{"type":"server_vad","threshold":0.65,'
+        '"prefix_padding_ms":350,"silence_duration_ms":600}'
+    )
+    response = _upload(client, chunking_strategy=strategy)
+    assert response.status_code == 200
+    override = client.fake_engine.calls[-1]["vad_override"]
+    assert override is not None
+    assert override.threshold == 0.65
+    assert override.speech_pad_ms == 350
+    assert override.min_silence_ms == 600
+    # Isolation: the deployment settings are untouched by the request.
+    assert server.settings.vad.threshold == 0.5
+    assert server.settings.vad.speech_pad_ms == 250
+
+
+def test_transcribe_chunking_strategy_partial_fields_keep_defaults(client):
+    _upload(
+        client,
+        chunking_strategy='{"type":"server_vad","threshold":0.2}',
+    )
+    override = client.fake_engine.calls[-1]["vad_override"]
+    assert override.threshold == 0.2
+    # Omitted fields fall back to the deployment defaults.
+    assert override.speech_pad_ms == 250
+    assert override.min_silence_ms == 300
+
+
+def test_transcribe_rejects_bad_chunking_strategy(client):
+    response = _upload(
+        client, chunking_strategy='{"type":"server_vad","threshold":1.5}'
+    )
+    assert response.status_code == 400
+    body = response.json()["error"]
+    assert body["param"] == "chunking_strategy.threshold"
+    assert body["code"] == "invalid_value"
+    assert body["type"] == "invalid_request_error"
 
 
 def test_transcribe_rejects_bad_format(client):
@@ -1467,18 +1703,7 @@ def test_streaming_sse(client):
     assert delta_events[0]["choices"][0]["delta"]["content"] == delta_events[0]["text"]
 
 
-def test_streaming_drops_partials_when_asked(client):
-    response = _upload(client, stream="true", stream_partials="false")
-    kinds = [
-        json.loads(line[6:])["type"]
-        for line in response.text.splitlines()
-        if line.startswith("data: ") and line.strip() != "data: [DONE]"
-    ]
-    assert "transcript.text.delta" not in kinds
-    assert "transcript.text.segment" in kinds
-
-
-def test_streaming_via_query_param_or_enable_streaming(client):
+def test_streaming_via_query_param(client):
     # Test query param ?stream=true (GPUStack / cURL URL format)
     response = client.post(
         "/v1/audio/transcriptions?stream=true",
@@ -1487,31 +1712,6 @@ def test_streaming_via_query_param_or_enable_streaming(client):
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/event-stream")
     assert response.text.strip().endswith("data: [DONE]")
-
-    # Test enable_streaming flag
-    response2 = client.post(
-        "/v1/audio/transcriptions?enable_streaming=true",
-        files={"file": ("a.wav", wav_bytes(), "audio/wav")},
-    )
-    assert response2.status_code == 200
-    assert response2.headers["content-type"].startswith("text/event-stream")
-    assert response2.text.strip().endswith("data: [DONE]")
-
-
-def test_streaming_forwards_lm_options(client):
-    from app import server
-
-    _upload(client, stream="true", use_lm="true", beam_width="8")
-    assert server.engine.calls[-1]["use_lm"] is True
-    assert server.engine.calls[-1]["beam_width"] == 8
-
-
-def test_non_streaming_forwards_lm_options(client):
-    from app import server
-
-    _upload(client, use_lm="false", beam_width="4")
-    assert server.engine.calls[-1]["use_lm"] is False
-    assert server.engine.calls[-1]["beam_width"] == 4
 
 
 def test_streaming_surfaces_engine_errors(monkeypatch):
@@ -1637,36 +1837,29 @@ def test_websocket_f32_odd_byte_split_rejoins(client):
     assert np.allclose(rejoined, original.astype(np.float32))
 
 
-def test_websocket_forwards_lm_options(client):
+def test_websocket_shim_ignores_custom_query_params(client):
+    # The deprecated shim carries no custom knobs: legacy query params are
+    # ignored and never reach the live session.
     from app import server
 
     with client.websocket_connect(
-        "/v1/audio/transcriptions/stream?use_lm=false&beam_width=6"
+        "/v1/audio/transcriptions/stream"
+        "?left_chunks=3&use_lm=false&beam_width=6&diarize=true&speaker_labels=true"
     ) as ws:
         created = ws.receive_json()
-        assert created["use_lm"] is False
-        assert created["beam_width"] == 6
+        assert created["type"] == "session.created"
+        assert "left_chunks" not in created
+        assert "use_lm" not in created
+        assert "beam_width" not in created
+        assert "diarize" not in created
+        ws.send_bytes(np.zeros(int(0.6 * SAMPLE_RATE), dtype="<f4").tobytes())
+        assert ws.receive_json()["type"] == "transcript.text.segment"
         ws.send_text("stop")
         ws.receive_json()
     call = server.engine.calls[-1]
-    assert call["use_lm"] is False
-    assert call["beam_width"] == 6
-
-
-def test_websocket_rejects_lm_when_none_loaded(client):
-    with client.websocket_connect("/v1/audio/transcriptions/stream?use_lm=true") as ws:
-        error = ws.receive_json()
-        assert error["type"] == "error"
-        assert "no KenLM model is loaded" in error["error"]["message"]
-
-
-def test_websocket_rejects_bad_beam_width(client):
-    with client.websocket_connect(
-        "/v1/audio/transcriptions/stream?beam_width=wide"
-    ) as ws:
-        error = ws.receive_json()
-        assert error["type"] == "error"
-        assert "beam_width must be an integer" in error["error"]["message"]
+    assert call["left_chunks"] is None
+    assert call["use_lm"] is None
+    assert call["beam_width"] is None
 
 
 def test_api_key_enforced(monkeypatch):
@@ -2080,7 +2273,7 @@ def test_pad_for_decode_pads_short_pieces():
     # 0.5 s of audio: under MIN_PADDED_SECONDS, so it is padded to 1 s and then
     # gains one mel frame of tail silence.
     wav = np.ones(8000, np.float32) * 0.5
-    padded = pad_for_decode(wav, 0, 8000)
+    padded, _lead = pad_for_decode(wav, 0, 8000)
     assert len(padded) == 16000 + MEL_FRAME_SAMPLES
 
 
@@ -2090,7 +2283,7 @@ def test_pad_for_decode_is_hop_aligned_with_a_tail_frame():
     # A length that is not a whole number of mel frames is rounded up and given
     # a full tail frame, so the decoder never masks a partial last frame.
     wav = np.ones(1700, np.float32) * 0.5
-    padded = pad_for_decode(wav, 0, 1700)
+    padded, _lead = pad_for_decode(wav, 0, 1700)
     assert len(padded) % MEL_HOP_SAMPLES == 0
     assert len(padded) >= 1700 + MEL_FRAME_SAMPLES
 
@@ -2101,8 +2294,106 @@ def test_pad_for_decode_gives_head_pieces_lead_in():
     # A 1.5 s file at the head of the timeline: the first syllable must sit at
     # least one encoder chunk in, so the encoder has left context for it.
     wav = np.ones(int(1.5 * 16000), dtype=np.float32) * 0.5
-    padded = pad_for_decode(wav, 0, len(wav))
+    padded, lead = pad_for_decode(wav, 0, len(wav))
+    assert lead == HEAD_LEAD_IN_SAMPLES
     assert len(padded) >= HEAD_LEAD_IN_SAMPLES + len(wav)
+
+
+def test_estimate_noise_sigma_measures_quiet_floor():
+    from app.audio import estimate_noise_sigma
+
+    # A piece that is mostly loud speech with a quiet tail: the noise floor is
+    # the quietest quarter's median RMS, so the speech does not raise it.
+    speech = np.ones(12000, np.float32) * 0.5
+    quiet = np.zeros(4000, np.float32)
+    assert estimate_noise_sigma(np.concatenate([speech, quiet])) < 0.01
+    # A fully digital-silent piece returns ~0, so its lead-in pad is silent too
+    # instead of injecting hiss.
+    assert estimate_noise_sigma(np.zeros(8000, np.float32)) == 0.0
+
+
+def test_leading_silence_samples_measures_natural_pause():
+    from app.audio import leading_silence_samples
+
+    # A piece that opens with 0.3 s of silence then speech: the natural head
+    # silence is measured, so the lead-in only pads the missing part.
+    silence = np.zeros(4800, np.float32)
+    speech = np.ones(8000, np.float32) * 0.5
+    assert leading_silence_samples(np.concatenate([silence, speech])) == 4800
+    # A piece that opens straight into speech has no natural lead-in.
+    assert leading_silence_samples(speech) == 0
+
+
+def test_pad_for_decode_pads_every_piece_with_noise_matched_lead_in():
+    from app.audio import pad_for_decode
+
+    # A piece after a VAD cut (start > 0) still gets the adaptive lead-in, and
+    # the pad is the piece's measured noise, not a zero step.
+    rng = np.random.default_rng(0)
+    piece = rng.normal(0.0, 0.05, 8000).astype(np.float32)
+    padded, lead = pad_for_decode(piece, 8000, 16000, lead_samples=7680)
+    assert lead == 7680  # pure noise has no natural silence, so all is padded
+    assert len(padded) >= 7680 + 8000
+    head_pad = padded[:lead]
+    assert float(np.std(head_pad)) > 0.0  # noise, not zeros
+
+
+def test_pad_for_decode_counts_natural_silence_toward_lead_in():
+    from app.audio import pad_for_decode
+
+    # A piece that already opens with 0.2 s of silence only gets the missing
+    # part of the lead-in padded, so the total front context is one chunk. The
+    # piece is long enough that the short-piece floor does not interfere.
+    lead = 7680
+    natural = 3200
+    silence = np.zeros(natural, np.float32)
+    speech = np.ones(12000, np.float32) * 0.5
+    padded, added = pad_for_decode(
+        np.concatenate([silence, speech]), 0, natural + 12000, lead_samples=lead
+    )
+    assert added == lead - natural
+    assert len(padded) >= lead + 12000
+
+
+def test_lead_in_samples_derives_from_checkpoint_config(tmp_path):
+    from app.engine import TranscriptionEngine
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"chunk_frames": 20, "frame_rate": 25})
+    )
+    engine = TranscriptionEngine(replace(Settings.from_env(), model_path=str(tmp_path)))
+    # 20 frames / 25 fps * 16000 = 12800 samples of left context, not a
+    # hardcoded constant.
+    assert engine._lead_in_samples() == 12800
+
+
+def test_lead_in_samples_falls_back_without_geometry(tmp_path):
+    from app.engine import TranscriptionEngine
+
+    engine = TranscriptionEngine(replace(Settings.from_env(), model_path=str(tmp_path)))
+    # No config.json: fall back to one 0.48 s encoder chunk (12 / 25 * 16000).
+    assert engine._lead_in_samples() == 7680
+
+
+def test_word_timestamps_subtract_the_lead_in():
+    from app.engine import TranscriptionEngine
+
+    engine = TranscriptionEngine(Settings.from_env())
+
+    class Asr:
+        def decode_units(self, ids):
+            return "▁ok" if ids == [5] else ""
+
+    engine._asr = Asr()
+    seg = Segment("", 0.0, 0.0)
+    # One piece decoded with a 3200-sample lead-in; the word sits at frame 0 of
+    # the padded piece, so its raw source-timeline start would be -0.2 s. The
+    # clamp keeps every word span inside the piece's own [start, end], so it
+    # lands at 0.0 instead of going negative.
+    engine._attach_words([seg], [(0, 8000, 3200)], [np.array([5, 5, 0, 0])])
+    assert seg.words
+    assert seg.words[0].start == pytest.approx(0.0)
+    assert seg.words[0].start >= 0.0
 
 
 def test_engine_pads_pieces_at_the_decode_boundary():
@@ -2147,13 +2438,96 @@ def test_stream_vad_latches_and_releases():
     assert vad.process_frame(loud) is True
     assert vad.has_speech is True
     assert vad.process_frame(quiet) is False
-    # Silence below the hysteresis floor for min_silence_ms releases the latch.
+    # The VAD no longer releases the latch on a short pause: silence_s climbs
+    # monotonically and the Endpointer owns the utterance boundary. The latch
+    # holds through the pause; only reset() clears it.
     for _ in range(4):
-        vad.process_frame(quiet)
-    assert vad.has_speech is False
+        assert vad.process_frame(quiet) is False
+    assert vad.has_speech is True
+    assert vad.silence_s > 0.0
     vad.reset()
     assert vad.has_speech is False
     assert vad.silence_s == 0.0
+
+
+def test_noise_floor_tracks_snr():
+    from app.vad import _NoiseFloor
+
+    floor = _NoiseFloor(alpha=0.5, cap=1e-2)
+    # A quiet frame sets a low floor.
+    assert floor.update(1e-4) == pytest.approx(1e-4)
+    # A loud speech frame raises the energy but barely moves the floor (slow
+    # rise), so the noise estimate is not dragged up by speech.
+    floor.update(9e-3)
+    assert floor.floor < 1e-3
+    # SNR is the latest peak energy over the floor, at least 1.
+    assert floor.snr >= 1.0
+    # Falling energy pulls the floor down quickly (fast fall).
+    before = floor.floor
+    floor.update(0.0)
+    assert floor.floor < before
+
+
+def test_adaptive_thresholds_scale_with_noise():
+    from app.vad import VadConfig, adaptive_thresholds
+
+    config = VadConfig(enabled=True, threshold=0.5, negative_ratio=0.35, snr_gain=0.5)
+    # A clean channel (floor 0 -> -90 dBFS) keeps the base threshold.
+    th_on, th_off = adaptive_thresholds(0.5, 0.35, 0.0, config)
+    assert th_on == pytest.approx(0.5)
+    assert th_off == pytest.approx(0.5 * 0.35)
+    # A noisy channel (floor 0.2 -> -7 dBFS, past the -20 dBFS saturation)
+    # lifts th_on by the full +0.15, a real shift, not the old +0.005 no-op.
+    th_on2, th_off2 = adaptive_thresholds(0.5, 0.35, 0.2, config)
+    assert th_on2 == pytest.approx(0.65)
+    assert th_off2 == pytest.approx(th_on2 * 0.35)
+    assert th_on2 - th_on > 0.05
+    # A mid-noise channel (-45 dBFS) lifts partway, smoothly between the bounds.
+    th_mid, _ = adaptive_thresholds(0.5, 0.35, 10 ** (-45 / 10), config)
+    assert 0.5 < th_mid < 0.65
+
+
+def test_vad_dynamic_preroll_rolls_back_to_floor():
+    from app.vad import VadConfig, _probs_to_regions
+
+    config = VadConfig(
+        enabled=True,
+        threshold=0.5,
+        min_speech_ms=32,
+        min_silence_ms=300,
+        speech_pad_ms=0,
+        preroll_ms=500,
+    )
+    # 4 silent windows at the noise floor, then a speech run.
+    probs = np.array([0.0] * 4 + [0.9] * 3 + [0.0] * 3)
+    energies = np.array([1e-5] * 4 + [9e-3] * 3 + [1e-5] * 3)
+    regions = _probs_to_regions(probs, config, 10 * 512, energies)
+    # The region head rolls back from the onset window to the last floor point,
+    # so the soft onset before the threshold crossing is not cut.
+    assert regions
+    start, _ = regions[0]
+    assert start < 4 * 512
+
+
+def test_stream_vad_silence_is_monotonic():
+    from app.vad import StreamVAD, VadConfig
+
+    vad = StreamVAD(VadConfig(enabled=True, threshold=0.5, min_silence_ms=100))
+    loud = np.ones(512, np.float32) * 0.9
+    quiet = np.zeros(512, np.float32)
+    vad.process_frame(loud)
+    # After speech, each quiet window grows silence_s monotonically; it is never
+    # reset by a latch release (the old 300 ms reset cut sentences short).
+    prev = vad.silence_s
+    for _ in range(6):
+        vad.process_frame(quiet)
+        assert vad.silence_s >= prev
+        prev = vad.silence_s
+    assert vad.silence_s > 0.0
+    # A new speech frame resets the silence counter, not the latch.
+    vad.process_frame(loud)
+    assert vad.silence_s == 0.0
+    assert vad.has_speech is True
 
 
 def test_energy_backend_finds_loud_regions():
@@ -2257,7 +2631,13 @@ def test_live_stream_owns_session_diarizer_when_diarizing():
 
 
 class _ChunkStubAsr:
-    """A stub whose window decode emits one unit id per 12-frame block."""
+    """A stub whose window decode emits one unit id per loud 12-frame block.
+
+    Each block of 12 frames (7680 samples) gets unit ``5 + block`` when its
+    audio is loud, and stays blank when quiet, so a silent stretch decodes to
+    empty text the way the real CTC model does. This lets the endpoint and
+    LocalAgreement tests exercise a quiet tail that does not keep adding words.
+    """
 
     def __init__(self):
         self.device = "cpu"
@@ -2267,12 +2647,16 @@ class _ChunkStubAsr:
         self.run_calls: list[tuple[int, bool, int | None]] = []
 
     def _forward(self, wavs, streaming, left_chunks):
-        self.forward_calls.append((len(wavs[0]), streaming, left_chunks))
-        n_frames = len(wavs[0]) // 640
+        audio = np.asarray(wavs[0], dtype=np.float32)
+        self.forward_calls.append((len(audio), streaming, left_chunks))
+        n_frames = len(audio) // 640
         vocab = 16
         logits = np.zeros((1, n_frames, vocab), dtype=np.float32)
+        block_samples = 12 * 640
         for block in range(n_frames // 12):
-            logits[0, block * 12 + 3, 5 + block] = 1.0
+            seg = audio[block * block_samples : (block + 1) * block_samples]
+            if seg.size and float(np.max(np.abs(seg))) > 0.01:
+                logits[0, block * 12 + 3, 5 + block] = 1.0
         return logits, np.array([n_frames])
 
     def decode_units(self, ids):
@@ -2356,7 +2740,7 @@ def test_live_stream_accept_emits_string_events():
 
     stream = LiveStream(engine)
     chunk = round(0.48 * SAMPLE_RATE)
-    events = stream.accept(np.zeros(chunk, np.float32))
+    events = stream.accept(np.ones(chunk, np.float32))
     assert events
     for event in events:
         assert event.kind in {"partial", "final"}
@@ -2390,19 +2774,21 @@ def test_live_session_windows_and_freezes():
     _engine, session = _live_session(stub)
     chunk = round(0.48 * SAMPLE_RATE)
 
-    # Step through four chunks. The window is left+2 = 3 chunks, so the first
-    # chunk freezes (its audio moves to the head) when the fourth arrives. The
-    # stub labels units per window-local block, so the partial is the last
-    # block's text: it advances while the window grows, then repeats.
-    session.accept(np.zeros(chunk, np.float32))
-    assert session.partial == "u5"
-    session.accept(np.zeros(chunk, np.float32))
+    # Step through four loud chunks. The window is left+2 = 3 chunks, so the
+    # first chunk freezes (its audio and text move to the head) when the fourth
+    # arrives. The partial is the whole utterance so far: the frozen head text
+    # plus the live window's text, so chunk 0 is never dropped. The stub labels
+    # units per window-local block, so a frozen chunk and the new window's first
+    # block can share a label; the accumulation still carries every chunk.
+    session.accept(np.ones(chunk, np.float32))
     assert session.partial == "u6"
-    session.accept(np.zeros(chunk, np.float32))
-    assert session.partial == "u7"
+    session.accept(np.ones(chunk, np.float32))
+    assert session.partial == "u5 u6"
+    session.accept(np.ones(chunk, np.float32))
+    assert session.partial == "u5 u6 u7"
     assert len(session.head) == 0
-    session.accept(np.zeros(chunk, np.float32))
-    assert session.partial == "u7"
+    session.accept(np.ones(chunk, np.float32))
+    assert session.partial == "u5 u5 u6 u7"
     assert len(session.head) == chunk  # chunk 0 frozen into the head
     # Every step decoded a window of at most 3 chunks, in streaming mode.
     assert all(call[1] is True for call in stub.forward_calls)
@@ -2424,6 +2810,44 @@ def test_live_session_endpoint_redecodes_with_full_context():
     assert partial == ""
     # The final decode used full context (streaming=False, no left limit).
     assert stub.run_calls[-1] == (1, False, None)
+
+
+def test_utterance_has_speech_latches_and_skips_trim():
+    stub = _ChunkStubAsr()
+    _engine, session = _live_session(stub, endpoint_s=100.0)
+    chunk = round(0.48 * SAMPLE_RATE)
+    # Feed ~5 s of loud audio. Once speech latches, the buffer is never trimmed
+    # mid-sentence, so the head of a long utterance is not wiped (the old
+    # keep_tail(1s) on the USE_VAD=false path dropped the first 7 s of a call).
+    for _ in range(11):
+        session.accept(np.ones(chunk, np.float32))
+    assert len(session._buf) == 11 * chunk
+
+
+def test_pretrim_is_chunk_aligned():
+    stub = _ChunkStubAsr()
+    _engine, session = _live_session(stub, endpoint_s=100.0)
+    chunk = round(0.48 * SAMPLE_RATE)
+    # Feed silence (no speech) past the 3 s trim threshold. The trim only runs
+    # before speech and always keeps a whole number of chunks, so the window
+    # geometry never shifts mid-utterance.
+    for _ in range(8):
+        session.accept(np.zeros(chunk, np.float32))
+    assert len(session._buf) % chunk == 0
+    assert len(session._buf) < 8 * chunk  # the trim fired and shed the head
+
+
+def test_partial_accumulates_so_chunk_zero_is_never_lost():
+    stub = _ChunkStubAsr()
+    _engine, session = _live_session(stub, endpoint_s=100.0)
+    chunk = round(0.48 * SAMPLE_RATE)
+    # Drive five loud chunks. session.partial is the whole utterance so far: the
+    # frozen head text plus the live window's text. Chunk 0's word is present in
+    # every partial from the first step onward, even after it freezes out of the
+    # window (the old texts[-1] dropped it).
+    for _ in range(5):
+        session.accept(np.ones(chunk, np.float32))
+        assert "u6" in session.partial
 
 
 def test_live_stream_flush_pushes_the_sub_step_tail():
@@ -2458,17 +2882,119 @@ def test_pre_session_flush_decodes_directly():
     assert stream._closed is True
 
 
+def test_live_stream_commit_keeps_the_stream_open():
+    # commit() ends the utterance but not the stream: a second turn on the
+    # same LiveStream still decodes, while flush() stays terminal.
+    from app.engine import LiveStream
+
+    class StubEngine:
+        settings = Settings.from_env()
+
+        def _submit(self, call):
+            return call()
+
+        def transcribe(self, _wav, **_kwargs):
+            from app.audio import Segment
+
+            return [Segment("xin chao", 0.0, 0.5)]
+
+    stream = LiveStream(StubEngine())
+    stream._pending = np.zeros(SAMPLE_RATE // 2, np.float32)
+    assert stream.commit() == "xin chao"
+    assert stream._closed is False
+    stream._pending = np.zeros(SAMPLE_RATE // 2, np.float32)
+    assert stream.commit() == "xin chao"
+    assert stream._closed is False
+    # Nothing pending: the terminal flush closes the stream.
+    assert stream.flush() == ""
+    assert stream._closed is True
+
+
+def test_live_stream_clear_discards_pending_audio():
+    from app.engine import LiveStream
+
+    class StubEngine:
+        settings = Settings.from_env()
+
+        def _submit(self, call):
+            return call()
+
+        def transcribe(self, _wav, **_kwargs):
+            return []
+
+    stream = LiveStream(StubEngine())
+    stream._pending = np.zeros(SAMPLE_RATE, np.float32)
+    stream.clear()
+    assert stream._pending.size == 0
+    # The cleared stream commits nothing: no stale audio survives.
+    assert stream.commit() == ""
+
+
+def test_live_session_manual_commit_skips_the_endpoint():
+    # manual_commit (turn_detection: null) keeps the utterance open past the
+    # endpoint rule; only flush finalises it.
+    stub = _ChunkStubAsr()
+    _engine, session = _live_session(stub, endpoint_s=0.05)
+    session.manual_commit = True
+    chunk = round(0.48 * SAMPLE_RATE)
+    finals, _partial = session.accept(np.ones(chunk, np.float32))
+    assert finals == []
+    # A long quiet tail would endpoint at 0.05 s patience; manual mode holds.
+    finals, _partial = session.accept(np.zeros(4 * chunk, np.float32))
+    assert finals == []
+    assert session.flush() == "FINAL"
+
+
+def test_live_session_endpoint_fires_without_manual_commit():
+    stub = _ChunkStubAsr()
+    _engine, session = _live_session(stub, endpoint_s=0.05)
+    chunk = round(0.48 * SAMPLE_RATE)
+    session.accept(np.ones(chunk, np.float32))
+    finals, _partial = session.accept(np.zeros(4 * chunk, np.float32))
+    assert finals == ["FINAL"]
+
+
+def test_transcribe_job_vad_override_is_per_request():
+    # A chunking_strategy override builds a per-request VAD and never mutates
+    # the deployment settings or the shared VAD config.
+    from app.engine import TranscriptionEngine
+
+    stub = _ChunkStubAsr()
+    settings = replace(Settings.from_env(), use_vad=True, vad_threshold=0.5)
+    engine = TranscriptionEngine(settings)
+    engine._asr = stub
+    override = replace(settings.vad, threshold=0.9, min_silence_ms=700)
+    submission, _offsets = engine.transcribe_job(
+        np.ones(SAMPLE_RATE, np.float32), vad_override=override
+    )
+    assert submission.result() == ["FINAL"]
+    # The shared detector keeps the deployment config untouched.
+    assert engine._vad.config.threshold == 0.5
+    assert engine._vad.config.min_silence_ms == 300
+
+
 def test_sse_starts_with_the_session_event(client):
     response = _upload(client, stream="true")
     first = json.loads(response.text.splitlines()[0][6:])
     assert first["type"] == "transcript.text.session"
     assert first["model"]
     assert first["language"] == "vi"
+    # The SSE session event carries no internal model knobs.
+    assert "left_chunks" not in first
+    assert "use_lm" not in first
+    assert "beam_width" not in first
 
 
-def test_transcribe_forwards_diarize(client):
-    _upload(client, diarize="true")
-    assert client.fake_engine.diarize_calls[-1] is True
+def test_transcribe_diarize_follows_settings_not_the_request(client, monkeypatch):
+    # Diarization is an operator setting now: the per-request ``diarize`` field
+    # is gone, and the engine falls back to settings when nobody overrides.
+    from app import server
+
+    monkeypatch.setattr(
+        server, "settings", replace(server.settings, diarization_enabled=True)
+    )
+    _upload(client, diarize="false")
+    assert client.fake_engine.diarize_calls[-1] is None
 
 
 def test_model_recognition_accepts_identity_names(client, monkeypatch):
@@ -2767,7 +3293,9 @@ def test_vad_min_speech_keeps_a_short_syllable():
     probs = np.array([0.9] * 4 + [0.0] * 9)
     regions = _probs_to_regions(probs, config, 13 * 512)
     assert regions == [(0, 4 * 512)]
-    # The old 250 ms floor would have swallowed this syllable.
+    # Peak-confidence gating: even a strict 250 ms duration floor keeps this
+    # 128 ms syllable, because its 0.9 peak clears peak_gate. The hard duration
+    # floor alone would have swallowed it.
     strict = VadConfig(
         enabled=True,
         threshold=0.5,
@@ -2775,7 +3303,11 @@ def test_vad_min_speech_keeps_a_short_syllable():
         min_silence_ms=300,
         speech_pad_ms=0,
     )
-    assert _probs_to_regions(probs, strict, 13 * 512) == []
+    assert _probs_to_regions(probs, strict, 13 * 512) == [(0, 4 * 512)]
+    # A short run that is both under the duration floor and under the adaptive
+    # peak gate (0.6 here) is dropped by both rules.
+    weak = np.array([0.55] * 4 + [0.0] * 9)
+    assert _probs_to_regions(weak, strict, 13 * 512) == []
 
 
 def test_vad_pads_the_tail_of_a_region():
@@ -3634,12 +4166,12 @@ def test_realtime_samples_decodes_base64_pcm16():
 
     pcm = np.array([0, 16384, -16384, 32767], dtype=np.int16)
     audio = base64.b64encode(pcm.tobytes()).decode()
-    samples = _realtime_samples(audio, SAMPLE_RATE)
+    samples = _realtime_samples(audio, "pcm16", SAMPLE_RATE)
     assert samples.dtype == np.float32
     assert np.allclose(samples, pcm.astype(np.float32) / 32768.0)
     # Empty and undecodable input yield an empty array, never an error.
-    assert _realtime_samples("", SAMPLE_RATE).size == 0
-    assert _realtime_samples("!!!not base64!!!", SAMPLE_RATE).size == 0
+    assert _realtime_samples("", "pcm16", SAMPLE_RATE).size == 0
+    assert _realtime_samples("!!!not base64!!!", "pcm16", SAMPLE_RATE).size == 0
 
 
 def test_realtime_samples_resamples_when_rate_differs():
@@ -3650,16 +4182,170 @@ def test_realtime_samples_resamples_when_rate_differs():
     # 480 samples at 24 kHz is 20 ms; at 16 kHz that is 320 samples.
     pcm = np.zeros(480, dtype=np.int16)
     audio = base64.b64encode(pcm.tobytes()).decode()
-    samples = _realtime_samples(audio, 24000)
+    samples = _realtime_samples(audio, "pcm16", 24000)
     assert abs(samples.size - 320) <= 2
 
 
-def test_realtime_compatibility_layer(client):
+def test_realtime_samples_decodes_g711():
     import base64
 
-    def pcm(samples):
-        return base64.b64encode(np.asarray(samples, np.int16).tobytes()).decode()
+    from app.audio import decode_g711
+    from app.server import _realtime_samples
 
+    # The decode tables stay in [-1, 1] and the clipped extremes are exact.
+    ulaw = decode_g711(bytes(range(256)), "g711_ulaw")
+    assert ulaw.dtype == np.float32
+    assert ulaw.min() >= -1.0 and ulaw.max() <= 1.0
+    assert ulaw[0x80] == pytest.approx(1.0)  # clipped full-scale positive
+    assert ulaw[0x00] == pytest.approx(-1.0)  # clipped full-scale negative
+    assert ulaw[0xFF] == pytest.approx(0.0)  # the zero code
+    alaw = decode_g711(bytes(range(256)), "g711_alaw")
+    assert alaw.min() >= -1.0 and alaw.max() <= 1.0
+
+    # 100 G.711 ulaw bytes at 8 kHz resample to ~200 samples at 16 kHz.
+    audio = base64.b64encode(bytes(100)).decode()
+    samples = _realtime_samples(audio, "g711_ulaw", 8000)
+    assert abs(samples.size - 200) <= 2
+
+
+def test_realtime_session_created_payload(client):
+    with client.websocket_connect("/v1/realtime") as ws:
+        event = ws.receive_json()
+        assert event["type"] == "session.created"
+        session = event["session"]
+        assert session["id"].startswith("sess_")
+        assert session["object"] == "realtime.transcription_session"
+        assert session["model"]
+        assert session["modalities"] == ["text"]
+        assert session["input_audio_format"] == "pcm16"
+        assert session["input_audio_sample_rate"] == 16000
+        assert session["input_audio_transcription"] == {
+            "model": session["model"],
+            "language": "vi",
+        }
+        assert session["turn_detection"] == {
+            "type": "server_vad",
+            "threshold": 0.5,
+            "prefix_padding_ms": 300,
+            "silence_duration_ms": 800,
+        }
+
+
+def _pcm(samples):
+    import base64
+
+    return base64.b64encode(np.asarray(samples, np.int16).tobytes()).decode()
+
+
+def test_realtime_session_update_flat_shape(client):
+    with client.websocket_connect("/v1/realtime") as ws:
+        ws.receive_json()  # session.created
+        ws.send_json(
+            {
+                "type": "session.update",
+                "session": {
+                    "turn_detection": {
+                        "type": "server_vad",
+                        "threshold": 0.7,
+                        "prefix_padding_ms": 400,
+                        "silence_duration_ms": 500,
+                    },
+                    "input_audio_transcription": {"language": "en"},
+                },
+            }
+        )
+        updated = ws.receive_json()
+        assert updated["type"] == "session.updated"
+        session = updated["session"]
+        assert session["turn_detection"] == {
+            "type": "server_vad",
+            "threshold": 0.7,
+            "prefix_padding_ms": 400,
+            "silence_duration_ms": 500,
+        }
+        assert session["input_audio_transcription"]["language"] == "en"
+        # The change landed on this session's live stream, not on settings.
+        live = client.fake_engine._live
+        assert live.updates[-1]["threshold"] == 0.7
+        assert live.updates[-1]["silence_duration_ms"] == 500
+
+
+def test_realtime_session_update_nested_shape(client):
+    with client.websocket_connect("/v1/realtime") as ws:
+        ws.receive_json()  # session.created
+        ws.send_json(
+            {
+                "type": "session.update",
+                "session": {
+                    "audio": {
+                        "input": {
+                            "format": "g711_ulaw",
+                            "transcription": {"language": "vi"},
+                            "turn_detection": {
+                                "type": "server_vad",
+                                "silence_duration_ms": 600,
+                            },
+                        }
+                    }
+                },
+            }
+        )
+        updated = ws.receive_json()
+        assert updated["type"] == "session.updated"
+        session = updated["session"]
+        assert session["input_audio_format"] == "g711_ulaw"
+        assert session["input_audio_sample_rate"] == 8000
+        assert session["turn_detection"]["silence_duration_ms"] == 600
+        # Unpinned fields keep their adaptive defaults.
+        assert session["turn_detection"]["threshold"] == 0.5
+        assert session["turn_detection"]["prefix_padding_ms"] == 300
+
+
+def test_realtime_transcription_session_update_alias(client):
+    with client.websocket_connect("/v1/realtime") as ws:
+        ws.receive_json()  # session.created
+        ws.send_json(
+            {
+                "type": "transcription_session.update",
+                "session": {"turn_detection": None},
+            }
+        )
+        updated = ws.receive_json()
+        assert updated["type"] == "session.updated"
+        assert updated["session"]["turn_detection"] is None
+
+
+def test_realtime_invalid_update_emits_error_and_keeps_socket(client):
+    with client.websocket_connect("/v1/realtime") as ws:
+        ws.receive_json()  # session.created
+        ws.send_json(
+            {
+                "type": "session.update",
+                "session": {
+                    "turn_detection": {
+                        "type": "server_vad",
+                        "threshold": 1.5,
+                    }
+                },
+            }
+        )
+        error = ws.receive_json()
+        assert error["type"] == "error"
+        assert error["error"]["type"] == "invalid_request_error"
+        assert error["error"]["code"] == "invalid_value"
+        assert error["error"]["param"] == "turn_detection.threshold"
+        # The socket survives and the previous config is intact: a valid
+        # update right after still works.
+        ws.send_json(
+            {
+                "type": "session.update",
+                "session": {"turn_detection": None},
+            }
+        )
+        assert ws.receive_json()["type"] == "session.updated"
+
+
+def test_realtime_compatibility_layer(client):
     with client.websocket_connect("/v1/realtime") as ws:
         assert ws.receive_json()["type"] == "session.created"
 
@@ -3670,33 +4356,263 @@ def test_realtime_compatibility_layer(client):
         ws.send_json(
             {
                 "type": "input_audio_buffer.append",
-                "audio": pcm(np.zeros(1600, np.int16)),
+                "audio": _pcm(np.zeros(1600, np.int16)),
             }
         )
-        types = [ws.receive_json()["type"] for _ in range(2)]
-        assert types == [
-            "input_audio_buffer.speech_started",
-            "conversation.item.input_audio_transcription.delta",
-        ]
+        started = ws.receive_json()
+        delta = ws.receive_json()
+        assert started["type"] == "input_audio_buffer.speech_started"
+        assert started["audio_start_ms"] == 0
+        assert started["item_id"].startswith("item_")
+        assert delta["type"] == "conversation.item.input_audio_transcription.delta"
+        assert delta["item_id"] == started["item_id"]
+        # Native output contract: the model's exact text, byte for byte.
+        assert delta["delta"] == "xin"
 
         # A full step finalises: speech stops and the transcript lands.
         ws.send_json(
             {
                 "type": "input_audio_buffer.append",
-                "audio": pcm(np.zeros(7680, np.int16)),
+                "audio": _pcm(np.zeros(7680, np.int16)),
             }
         )
-        types = [ws.receive_json()["type"] for _ in range(2)]
-        assert types == [
-            "input_audio_buffer.speech_stopped",
-            "conversation.item.input_audio_transcription.completed",
-        ]
+        stopped = ws.receive_json()
+        completed = ws.receive_json()
+        assert stopped["type"] == "input_audio_buffer.speech_stopped"
+        assert stopped["item_id"] == started["item_id"]
+        assert (
+            completed["type"] == "conversation.item.input_audio_transcription.completed"
+        )
+        assert completed["item_id"] == started["item_id"]
+        assert completed["transcript"] == "xin chào"
 
-        # Commit flushes the session and emits the final transcript.
+        # Commit flushes the session and emits the final transcript. The first
+        # utterance already finalised, so its item_id was reset: the commit
+        # opens a fresh item instead of reusing the finished one.
         ws.send_json({"type": "input_audio_buffer.commit"})
+        committed = ws.receive_json()
         done = ws.receive_json()
+        assert committed["type"] == "input_audio_buffer.committed"
+        assert committed["item_id"].startswith("item_")
+        assert committed["item_id"] != started["item_id"]
+        assert done["type"] == "conversation.item.input_audio_transcription.completed"
+        assert done["item_id"] == committed["item_id"]
+        assert done["transcript"] == "kết thúc"
+
+
+def test_realtime_multi_turn_commit(client):
+    # commit() must not close the stream: a second utterance on the same
+    # WebSocket finalises too.
+    with client.websocket_connect("/v1/realtime") as ws:
+        ws.receive_json()  # session.created
+        # First turn: a partial block latches speech_started, then a full
+        # step finalises the utterance.
+        ws.send_json(
+            {
+                "type": "input_audio_buffer.append",
+                "audio": _pcm(np.zeros(1600, np.int16)),
+            }
+        )
+        ws.receive_json()  # speech_started
+        ws.receive_json()  # delta
+        ws.send_json(
+            {
+                "type": "input_audio_buffer.append",
+                "audio": _pcm(np.zeros(7680, np.int16)),
+            }
+        )
+        ws.receive_json()  # speech_stopped
+        ws.receive_json()  # completed
+        ws.send_json({"type": "input_audio_buffer.commit"})
+        ws.receive_json()  # committed
+        first = ws.receive_json()
+        assert first["type"] == "conversation.item.input_audio_transcription.completed"
+        assert first["transcript"] == "kết thúc"
+
+        # Second turn on the same connection.
+        ws.send_json(
+            {
+                "type": "input_audio_buffer.append",
+                "audio": _pcm(np.zeros(1600, np.int16)),
+            }
+        )
+        ws.receive_json()  # speech_started
+        ws.receive_json()  # delta
+        ws.send_json(
+            {
+                "type": "input_audio_buffer.append",
+                "audio": _pcm(np.zeros(7680, np.int16)),
+            }
+        )
+        ws.receive_json()  # speech_stopped
+        ws.receive_json()  # completed
+        ws.send_json({"type": "input_audio_buffer.commit"})
+        ws.receive_json()  # committed
+        second = ws.receive_json()
+        assert second["type"] == "conversation.item.input_audio_transcription.completed"
+        assert second["transcript"] == "kết thúc"
+        assert second["item_id"] != first["item_id"]
+
+
+def test_realtime_manual_turn_detection(client):
+    # turn_detection: null disables auto-endpointing: trailing silence does
+    # not finalise, only input_audio_buffer.commit does.
+    with client.websocket_connect("/v1/realtime") as ws:
+        ws.receive_json()  # session.created
+        ws.send_json({"type": "session.update", "session": {"turn_detection": None}})
+        updated = ws.receive_json()
+        assert updated["type"] == "session.updated"
+        assert updated["session"]["turn_detection"] is None
+
+        # Two blocks, far past the 0.8 s endpoint: still no final. The second
+        # block's partial repeats the first one, so the incremental delta
+        # carries nothing new and no delta event is emitted for it.
+        ws.send_json(
+            {
+                "type": "input_audio_buffer.append",
+                "audio": _pcm(np.zeros(1600, np.int16)),
+            }
+        )
+        assert ws.receive_json()["type"] == "input_audio_buffer.speech_started"
+        assert (
+            ws.receive_json()["type"]
+            == "conversation.item.input_audio_transcription.delta"
+        )
+        ws.send_json(
+            {
+                "type": "input_audio_buffer.append",
+                "audio": _pcm(np.zeros(16000, np.int16)),
+            }
+        )
+
+        ws.send_json({"type": "input_audio_buffer.commit"})
+        committed = ws.receive_json()
+        done = ws.receive_json()
+        assert committed["type"] == "input_audio_buffer.committed"
         assert done["type"] == "conversation.item.input_audio_transcription.completed"
         assert done["transcript"] == "kết thúc"
+
+
+def test_realtime_buffer_clear(client):
+    with client.websocket_connect("/v1/realtime") as ws:
+        ws.receive_json()  # session.created
+        ws.send_json(
+            {
+                "type": "input_audio_buffer.append",
+                "audio": _pcm(np.zeros(1600, np.int16)),
+            }
+        )
+        assert ws.receive_json()["type"] == "input_audio_buffer.speech_started"
+        assert (
+            ws.receive_json()["type"]
+            == "conversation.item.input_audio_transcription.delta"
+        )
+
+        ws.send_json({"type": "input_audio_buffer.clear"})
+        assert ws.receive_json()["type"] == "input_audio_buffer.cleared"
+
+        # The cleared buffer holds no stale audio: commit finalises nothing.
+        ws.send_json({"type": "input_audio_buffer.commit"})
+        committed = ws.receive_json()
+        done = ws.receive_json()
+        assert committed["type"] == "input_audio_buffer.committed"
+        assert done["type"] == "conversation.item.input_audio_transcription.completed"
+        assert done["transcript"] == ""
+
+
+def test_realtime_g711_session(client):
+    # Negotiate G.711 ulaw at 8 kHz, then feed telephony audio: it decodes and
+    # resamples off the event loop and the transcript still lands.
+    with client.websocket_connect("/v1/realtime") as ws:
+        ws.receive_json()  # session.created
+        ws.send_json(
+            {
+                "type": "session.update",
+                "session": {"input_audio_format": "g711_ulaw"},
+            }
+        )
+        updated = ws.receive_json()
+        assert updated["session"]["input_audio_format"] == "g711_ulaw"
+        assert updated["session"]["input_audio_sample_rate"] == 8000
+
+        import base64
+
+        ws.send_json(
+            {
+                "type": "input_audio_buffer.append",
+                "audio": base64.b64encode(bytes(800)).decode(),
+            }
+        )
+        assert ws.receive_json()["type"] == "input_audio_buffer.speech_started"
+        assert (
+            ws.receive_json()["type"]
+            == "conversation.item.input_audio_transcription.delta"
+        )
+        # 800 ulaw bytes at 8 kHz are 0.1 s; the fake needs one 0.48 s step.
+        ws.send_json(
+            {
+                "type": "input_audio_buffer.append",
+                "audio": base64.b64encode(bytes(3200)).decode(),
+            }
+        )
+        stopped = ws.receive_json()
+        done = ws.receive_json()
+        assert stopped["type"] == "input_audio_buffer.speech_stopped"
+        assert done["type"] == "conversation.item.input_audio_transcription.completed"
+        assert done["transcript"] == "xin chào"
+
+
+def test_realtime_concurrent_session_isolation(client):
+    # Two sessions negotiating opposite turn modes at the same time: no
+    # cross-talk, and the global settings never move.
+    from app import server
+
+    before = server.settings.vad
+    with (
+        client.websocket_connect("/v1/realtime") as ws_a,
+        client.websocket_connect("/v1/realtime") as ws_b,
+    ):
+        created_a = ws_a.receive_json()["session"]
+        created_b = ws_b.receive_json()["session"]
+        assert created_a["id"] != created_b["id"]
+
+        ws_a.send_json({"type": "session.update", "session": {"turn_detection": None}})
+        ws_b.send_json(
+            {
+                "type": "session.update",
+                "session": {
+                    "turn_detection": {
+                        "type": "server_vad",
+                        "threshold": 0.7,
+                        "prefix_padding_ms": 400,
+                        "silence_duration_ms": 500,
+                    }
+                },
+            }
+        )
+        updated_a = ws_a.receive_json()["session"]
+        updated_b = ws_b.receive_json()["session"]
+        assert updated_a["turn_detection"] is None
+        assert updated_b["turn_detection"]["threshold"] == 0.7
+        assert updated_b["turn_detection"]["silence_duration_ms"] == 500
+
+        live_a, live_b = client.fake_engine._live_sessions[-2:]
+        assert live_a.manual_commit is True
+        assert live_b.manual_commit is False
+        assert live_b.updates[-1]["threshold"] == 0.7
+        assert live_a.updates[-1]["manual_commit"] is True
+        # Audio on one session never reaches the other.
+        ws_a.send_json(
+            {
+                "type": "input_audio_buffer.append",
+                "audio": _pcm(np.zeros(1600, np.int16)),
+            }
+        )
+        assert ws_a.receive_json()["type"] == "input_audio_buffer.speech_started"
+        assert live_b.samples == []
+    # The deployment settings are untouched by both negotiations.
+    assert server.settings.vad.threshold == before.threshold
+    assert server.settings.vad.min_silence_ms == before.min_silence_ms
 
 
 def test_realtime_rejects_unknown_event(client):
@@ -3708,3 +4624,257 @@ def test_realtime_rejects_unknown_event(client):
         err = ws.receive_json()
         assert err["type"] == "error"
         assert "unknown realtime event" in err["error"]["message"]
+
+
+# --------------------------------------------------------------------------- #
+# Stage 3: algorithm fixes and adaptive upgrades
+# --------------------------------------------------------------------------- #
+
+
+def test_stream_vad_holds_state_in_band_and_silence_starts_at_zero():
+    from types import SimpleNamespace
+
+    from app.vad import StreamVAD, VadConfig
+
+    config = VadConfig(enabled=True, threshold=0.5, negative_ratio=0.35)
+    probs = iter([0.9, 0.4, 0.0, 0.0])
+    sv = StreamVAD(config)
+    sv._backend = SimpleNamespace(probabilities=lambda w: [next(probs)])
+    win = np.zeros(512, np.float32)
+
+    # Before any speech, silence_s must stay 0.0 even on quiet frames.
+    quiet = StreamVAD(config)
+    quiet._backend = SimpleNamespace(probabilities=lambda w: [0.0])
+    quiet.process_frame(win)
+    quiet.process_frame(win)
+    assert quiet.silence_s == 0.0
+    assert not quiet.has_speech
+
+    assert sv.process_frame(win) is True  # 0.9 >= th_on: latch
+    assert sv.has_speech and sv.silence_s == 0.0
+    assert sv.process_frame(win) is True  # 0.4 inside [th_off, th_on): hold
+    assert sv.silence_s == 0.0
+    sv.process_frame(win)  # 0.0 < th_off: start counting
+    assert sv.silence_s > 0.0
+
+
+def test_noise_pad_clamps_sigma_and_zero_is_pure_zeros():
+    from app.audio import _noise_pad, pad_for_decode
+
+    assert np.all(_noise_pad(64, 0.0, 1) == 0.0)
+    assert np.all(_noise_pad(64, 1e-9, 1) == 0.0)
+    loud = _noise_pad(4000, 0.5, 2)
+    assert loud.size == 4000
+    assert float(np.max(np.abs(loud))) < 0.5 * 6
+
+    # A tight speech-only clip must not get a loud white-noise head pad.
+    speech = np.ones(8000, np.float32) * 0.5
+    padded, lead = pad_for_decode(speech, 0, 8000, lead_samples=7680)
+    head = padded[:lead]
+    assert head.size > 0
+    assert float(np.sqrt(np.mean(head.astype(np.float64) ** 2))) <= 2e-3
+
+
+def test_normalize_loudness_boosts_quiet_speech_not_noise():
+    from app.audio import normalize_loudness
+
+    rng = np.random.default_rng(0)
+    # Quiet bursty speech: low background plus loud bursts.
+    quiet = rng.normal(0.0, 0.001, 16000).astype(np.float32)
+    quiet[4000:8000] += 0.02
+    before = float(np.sqrt(np.mean(quiet[4000:8000] ** 2)))
+    out = normalize_loudness(quiet)
+    after = float(np.sqrt(np.mean(out[4000:8000] ** 2)))
+    assert after > before
+
+    # Pure background noise is never amplified.
+    noise = rng.normal(0.0, 0.005, 16000).astype(np.float32)
+    assert normalize_loudness(noise) is noise
+
+    # Already-loud audio passes through untouched.
+    loud = (rng.normal(0.0, 0.2, 16000)).astype(np.float32)
+    assert normalize_loudness(loud) is loud
+
+
+def test_is_phantom_suppresses_noise_but_not_real_speech():
+    from app.engine import _is_phantom
+
+    # Near-silent: mostly blank argmax, low non-blank log-prob.
+    lp = np.zeros((100, 4), dtype=np.float32)
+    lp[:, 0] = -0.01  # blank dominates on quiet frames
+    lp[:, 1] = -2.0
+    lp[:, 2] = -4.0
+    lp[:, 3] = -4.0
+    lp[10, 0] = -2.0
+    lp[10, 1] = -1.6  # two weak non-blank frames (argmax, low log-prob)
+    lp[20, 0] = -2.0
+    lp[20, 1] = -1.6
+    assert _is_phantom(lp, 1e-4) is True
+    # Real quiet speech has a healthy peak RMS and is never suppressed.
+    assert _is_phantom(lp, 0.09) is False
+
+
+def test_confidence_gated_lm_bos_deletion_and_spelling():
+    from app.config import Settings
+    from app.engine import TranscriptionEngine
+
+    class Dec:
+        def __init__(self):
+            self.alpha = 1.0
+
+        def decode(self, lp, beam_width):
+            # Attenuated alpha recovers the dropped opening word.
+            return [5, 6, 7] if self.alpha < 0.5 else [6, 7]
+
+    class Asr(_ChunkStubAsr):
+        def _forward(self, wavs, streaming, left_chunks):
+            logits = np.zeros((1, 36, 16), dtype=np.float32)
+            logits[0, 1, 5] = 1.0
+            logits[0, 13, 6] = 1.0
+            logits[0, 25, 7] = 1.0
+            return logits, np.array([36])
+
+    engine = TranscriptionEngine(replace(Settings.from_env(), use_lm=True))
+    asr = Asr()
+    asr.lm_decoder = Dec()
+    engine._asr = asr
+    segments = engine.transcribe(np.ones(8000, np.float32))
+    # BOS deletion recovered by the attenuated-alpha retry.
+    assert segments[0].text == "u5 u6 u7"
+
+    # A spelling substitution is not a deletion: the beam result stands.
+    class Dec2(Dec):
+        def decode(self, lp, beam_width):
+            return [9] if self.alpha >= 0.5 else [5]
+
+    class Asr2(Asr):
+        def _forward(self, wavs, streaming, left_chunks):
+            logits = np.zeros((1, 36, 16), dtype=np.float32)
+            logits[0, 1, 5] = 1.0
+            return logits, np.array([36])
+
+    engine2 = TranscriptionEngine(replace(Settings.from_env(), use_lm=True))
+    asr2 = Asr2()
+    asr2.lm_decoder = Dec2()
+    engine2._asr = asr2
+    assert engine2.transcribe(np.ones(8000, np.float32))[0].text == "u9"
+
+
+def test_attach_words_never_negative():
+    from app.engine import TranscriptionEngine
+
+    engine = TranscriptionEngine(Settings.from_env())
+
+    class Asr:
+        def decode_units(self, ids):
+            return "▁ok" if ids == [5] else ""
+
+    engine._asr = Asr()
+    seg = Segment("", 0.0, 0.0)
+    engine._attach_words([seg], [(0, 8000, 3200)], [np.array([5, 5, 0, 0])])
+    assert seg.words
+    assert seg.words[0].start >= 0.0
+    assert seg.words[0].end >= seg.words[0].start
+
+
+def test_continuation_word_extends_endpoint_patience():
+    stub = _ChunkStubAsr()
+    _engine, session = _live_session(stub, endpoint_s=0.5)
+    chunk = round(0.48 * SAMPLE_RATE)
+    # Build a partial ending in a continuation word, then a quiet tail.
+    session.accept(np.ones(chunk, np.float32))
+    session.partial = "ok"
+    session._utterance_has_speech = True
+    session._last_accumulated = "ok"
+    session._buf.keep_tail(0)
+    session._buf.append(np.zeros(4 * chunk, np.float32))
+    finals, _ = session.commit(None, [], None)
+    # The continuation word holds the endpoint: no final yet at this quiet.
+    assert finals == []
+
+
+def test_realtime_delta_is_incremental_and_item_id_rotates(client, monkeypatch):
+    from app.engine import StreamEvent
+
+    class CumLive:
+        def __init__(self, engine):
+            self.engine = engine
+            self._step = 0
+            self.consumed_seconds = 0.0
+
+        def accept(self, samples):
+            self._step += 1
+            if self._step == 1:
+                return [StreamEvent("partial", "xin", 0.0, 0.0)]
+            if self._step == 2:
+                return [StreamEvent("partial", "xin chào", 0.0, 0.48)]
+            return [StreamEvent("partial", "xin chào cả", 0.0, 0.96)]
+
+        def commit(self):
+            return "xin chào"
+
+        def flush(self):
+            return "xin chào"
+
+        def clear(self):
+            pass
+
+        def update_config(self, **kw):
+            pass
+
+        def close(self):
+            pass
+
+    class Eng:
+        is_loaded = True
+        load_error = None
+
+        def new_live_session(self, *a, **k):
+            return CumLive(self)
+
+        def close(self):
+            pass
+
+    import app.server as server
+
+    monkeypatch.setattr(server, "engine", Eng())
+    with client.websocket_connect("/v1/realtime") as ws:
+        ws.receive_json()  # session.created
+        ws.send_json(
+            {
+                "type": "input_audio_buffer.append",
+                "audio": _pcm(np.zeros(1600, np.int16)),
+            }
+        )
+        started = ws.receive_json()  # speech_started
+        first_item = started["item_id"]
+        d1 = ws.receive_json()
+        ws.send_json(
+            {
+                "type": "input_audio_buffer.append",
+                "audio": _pcm(np.zeros(1600, np.int16)),
+            }
+        )
+        d2 = ws.receive_json()
+        assert d1["type"] == "conversation.item.input_audio_transcription.delta"
+        assert d1["delta"] == "xin"
+        # The second delta carries only the new suffix, not the whole prefix.
+        assert d2["delta"] == " chào"
+        assert d1["delta"] + d2["delta"] == "xin chào"
+        ws.send_json({"type": "input_audio_buffer.commit"})
+        ws.receive_json()  # committed
+        done = ws.receive_json()
+        assert done["transcript"] == "xin chào"
+        # After the commit the item_id resets: the next utterance gets a fresh
+        # one, so clients never merge two utterances into one item.
+        ws.send_json(
+            {
+                "type": "input_audio_buffer.append",
+                "audio": _pcm(np.zeros(1600, np.int16)),
+            }
+        )
+        started2 = ws.receive_json()  # speech_started
+        assert started2["type"] == "input_audio_buffer.speech_started"
+        assert started2["item_id"] != first_item
+        d3 = ws.receive_json()
+        assert d3["delta"] == "xin chào cả"
