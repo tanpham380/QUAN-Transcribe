@@ -452,7 +452,7 @@ class _StubDecoder:
         #: beam_width of every decode call, so tests can assert the knob flowed.
         self.calls: list[int] = []
 
-    def decode(self, log_probs, beam_width):
+    def decode(self, log_probs, beam_width, **kwargs):
         self.calls.append(beam_width)
         return [2]
 
@@ -598,7 +598,7 @@ def test_confidence_gated_lm_falls_back_to_greedy():
         alpha = 0.3
         beta = 1.0
 
-        def decode(self, log_probs, beam_width):
+        def decode(self, log_probs, beam_width, **kwargs):
             return [2]  # beam search drops the opening word "alo"
 
     stub.lm_decoder = Decoder()
@@ -625,7 +625,7 @@ def test_confidence_gate_keeps_beam_when_leading_is_weak():
         alpha = 0.3
         beta = 1.0
 
-        def decode(self, log_probs, beam_width):
+        def decode(self, log_probs, beam_width, **kwargs):
             return [2]  # beam says "call"
 
     stub.lm_decoder = Decoder()
@@ -4722,9 +4722,10 @@ def test_confidence_gated_lm_bos_deletion_and_spelling():
         def __init__(self):
             self.alpha = 1.0
 
-        def decode(self, lp, beam_width):
+        def decode(self, lp, beam_width, alpha=None, bias_words=None, **kwargs):
             # Attenuated alpha recovers the dropped opening word.
-            return [5, 6, 7] if self.alpha < 0.5 else [6, 7]
+            eff = self.alpha if alpha is None else alpha
+            return [5, 6, 7] if eff < 0.5 else [6, 7]
 
     class Asr(_ChunkStubAsr):
         def _forward(self, wavs, streaming, left_chunks):
@@ -4744,8 +4745,9 @@ def test_confidence_gated_lm_bos_deletion_and_spelling():
 
     # A spelling substitution is not a deletion: the beam result stands.
     class Dec2(Dec):
-        def decode(self, lp, beam_width):
-            return [9] if self.alpha >= 0.5 else [5]
+        def decode(self, lp, beam_width, alpha=None, bias_words=None, **kwargs):
+            eff = self.alpha if alpha is None else alpha
+            return [9] if eff >= 0.5 else [5]
 
     class Asr2(Asr):
         def _forward(self, wavs, streaming, left_chunks):
@@ -4878,3 +4880,217 @@ def test_realtime_delta_is_incremental_and_item_id_rotates(client, monkeypatch):
         assert started2["item_id"] != first_item
         d3 = ws.receive_json()
         assert d3["delta"] == "xin chào cả"
+
+
+# --------------------------------------------------------------------------- #
+# Stage 4: architecture-specific algorithms
+# --------------------------------------------------------------------------- #
+
+
+def test_hybrid_cache_lifecycle_reset_and_memory_budget():
+    from app.accel import (
+        CONV_KV_SHAPE,
+        CONV_STATE_SHAPE,
+        HIDDEN_STORE_SHAPE,
+        HybridEncoderCache,
+    )
+
+    cache = HybridEncoderCache()
+    assert not cache.primed
+    cache.conv_state = np.zeros(CONV_STATE_SHAPE, np.float32)
+    cache.attn_kv = np.zeros(CONV_KV_SHAPE, np.float32)
+    cache.hidden_store = np.zeros(HIDDEN_STORE_SHAPE, np.float32)
+    cache.mel_tail = np.zeros(160, np.float32)
+    assert cache.primed
+    # FP32 budget: conv + K/V + hidden store stays under 2 MiB per session.
+    assert cache.memory_bytes() <= 2 * 1024 * 1024
+    cache.reset()
+    assert not cache.primed
+    assert cache.conv_state is None and cache.hidden_store is None
+    assert cache.mel_tail is None and cache.memory_bytes() == 0
+
+
+def test_cached_encoder_falls_back_on_unsupported_model():
+    from app.accel import CachedGemma4Encoder
+
+    # A fake double with no encoder stack is not cacheable.
+    fake = type("M", (), {"cfg": type("C", (), {"chunk_frames": 12})()})()
+    assert CachedGemma4Encoder(fake).supported is False
+    # An encoder with the wrong layer count is not cacheable either.
+    bad = type("M", (), {"encoder": type("E", (), {"layers": [1, 2]})()})()
+    assert CachedGemma4Encoder(bad).supported is False
+
+
+def test_fast_decoder_blank_skipping_and_bias():
+    import sys
+    import types
+
+    from app.decoder import FastKenLMDecoder, extract_bias_words
+
+    class _State:
+        pass
+
+    class _Model:
+        def BeginSentenceWrite(self, s):
+            pass
+
+        def BaseScore(self, state, word, out):
+            return -1.0
+
+    kenlm = types.SimpleNamespace(State=_State, Model=_Model)
+    old = sys.modules.get("kenlm")
+    sys.modules["kenlm"] = kenlm
+    try:
+        base = type(
+            "B",
+            (),
+            {
+                "lm": _Model(),
+                "pieces": ["<blank>", "<unk>", "▁ok", "▁cho"],
+                "unigrams": {"ok", "cho"},
+                "prefixes": {"o", "ok", "c", "ch", "cho"},
+                "blank": 0,
+                "unk_offset": -10.0,
+                "alpha": 0.3,
+                "beta": 1.0,
+            },
+        )()
+        dec = FastKenLMDecoder(base)
+        assert dec.fast is True
+        # An all-blank frame collapses to the empty prefix.
+        blank_lp = np.array([[0.0, -5.0, -5.0, -5.0]] * 5, dtype=np.float32)
+        assert dec.decode(blank_lp, beam_width=4) == []
+        # Bias words are extracted, lowercased, punctuation-stripped, capped.
+        assert extract_bias_words("VieGem, GPUStack! học phí") == frozenset(
+            {"viegem", "gpustack", "học", "phí"}
+        )
+        assert extract_bias_words(None) == frozenset()
+        assert (
+            extract_bias_words(" ".join(f"w{i}" for i in range(400))).__len__() == 256
+        )
+        # Decoding never mutates the shared base decoder.
+        lp = np.array([[0.0, -4.0, -1.0, -4.0], [-4.0, -4.0, -4.0, -0.5]], np.float32)
+        dec.decode(lp, beam_width=4, bias_words=frozenset({"ok"}))
+        assert base.alpha == 0.3 and base.beta == 1.0
+        assert not hasattr(base, "bias_words")
+    finally:
+        if old is None:
+            sys.modules.pop("kenlm", None)
+        else:
+            sys.modules["kenlm"] = old
+
+
+def test_different_prompts_coalesce_into_one_forward():
+    from app.config import Settings
+    from app.engine import TranscriptionEngine
+
+    stub = _ChunkStubAsr()
+    engine = TranscriptionEngine(replace(Settings.from_env(), use_lm=False))
+    engine._asr = stub
+    # Two requests with different prompts, same decode signature, queued before
+    # the core dispatches: the GPU forward runs once over both pieces. Bias
+    # lives only in the per-piece CPU decode, never in the signature.
+    stub.forward_calls.clear()
+    stub.run_calls.clear()
+    wav = np.ones(8000, np.float32)
+    s1, _ = engine.transcribe_job(wav, prompt="ok")
+    s2, _ = engine.transcribe_job(wav, prompt="cho phí")
+    s1.result()
+    s2.result()
+    # One batched greedy run carrying both pieces (len(wavs) == 2 in one call).
+    assert any(count == 2 for count, _streaming, _left in stub.run_calls)
+
+
+def test_adaptive_controller_shrinks_and_grows():
+    from app.adaptive import AdaptiveBatchController, BatchObservation
+
+    ctl = AdaptiveBatchController(
+        window_ms=20.0,
+        microbatch_max_wait_ms=20.0,
+        subbatch_seconds=30.0,
+        sample_rate=16000,
+    )
+    full_subbatch = 30 * 16000
+    # Contention: a queued piece and live steps shrink the fair-share subbatch
+    # budget so long bulk files preempt more often for live microphones.
+    ctl.observe(BatchObservation(0.05, 0.2, 1.0, queued_pieces=3, active_live_steps=2))
+    assert ctl.effective_subbatch_samples < full_subbatch
+    # Idle: queued == 0 and no live steps grow the subbatch back to the
+    # configured value (the grow branch runs, proving no dead-code bug).
+    for _ in range(5):
+        ctl.observe(
+            BatchObservation(0.0, 0.05, 1.0, queued_pieces=0, active_live_steps=0)
+        )
+    assert ctl.effective_subbatch_samples == full_subbatch
+    # The gather window shrinks toward the 2 ms floor when idle and expands
+    # back toward max_wait under contention.
+    for _ in range(5):
+        ctl.observe(
+            BatchObservation(0.0, 0.05, 1.0, queued_pieces=0, active_live_steps=0)
+        )
+    assert ctl.effective_window_ms == 2.0
+    ctl.observe(BatchObservation(0.05, 0.2, 1.0, queued_pieces=3, active_live_steps=0))
+    assert ctl.effective_window_ms > 2.0
+    snap = ctl.snapshot()
+    assert snap["window_pinned"] is False
+    assert snap["effective_window_ms"] == ctl.effective_window_ms
+
+
+def test_circuit_breaker_opens_and_half_open_heals():
+    from app.core import EngineCore
+
+    calls = {"n": 0}
+
+    def run_batch(wavs, context):
+        calls["n"] += 1
+        if calls["n"] <= 3:
+            raise RuntimeError("cuda OOM")
+        return ["ok"] * len(wavs)
+
+    core = EngineCore(
+        run_batch,
+        sample_rate=16000,
+        window_ms=0.0,
+        max_requests=4,
+        batch_seconds=30.0,
+        circuit_threshold=3,
+        circuit_cooldown=0.0,
+    )
+    core.start()
+    try:
+        # Two failures stay closed; the third opens the circuit. Each failing
+        # submit surfaces the model's RuntimeError through result().
+        for _ in range(2):
+            with pytest.raises(RuntimeError):
+                core.submit_bulk([np.zeros(1600, np.float32)], (False, None, 1, 32))
+        assert not core._breaker.open
+        with pytest.raises(RuntimeError):
+            core.submit_bulk([np.zeros(1600, np.float32)], (False, None, 1, 32))
+        assert core._breaker.open and core._breaker.consecutive_failures == 3
+        # With cooldown 0 the next submit is the half-open probe; success heals.
+        out = core.submit_bulk([np.zeros(1600, np.float32)], (False, None, 1, 32))
+        assert out == ["ok"]
+        assert not core._breaker.open and core._breaker.consecutive_failures == 0
+    finally:
+        core.stop(drain_seconds=0.0)
+    stats = core.stats()
+    assert stats["circuit_open"] is False
+
+
+def test_word_timestamps_causal_delay_stays_bounded():
+    from app.engine import TranscriptionEngine
+
+    engine = TranscriptionEngine(Settings.from_env())
+
+    class Asr:
+        def decode_units(self, ids):
+            return "▁ok" if ids == [5] else ""
+
+    engine._asr = Asr()
+    seg = Segment("", 0.0, 0.0)
+    # A word at frame 0 of a piece with a 3200-sample lead-in: the causal-delay
+    # shift pulls it back one frame but the clamp keeps it at the piece start.
+    engine._attach_words([seg], [(0, 8000, 3200)], [np.array([5, 5, 0, 0])])
+    assert seg.words
+    assert seg.words[0].start >= 0.0
+    assert seg.words[0].end >= seg.words[0].start

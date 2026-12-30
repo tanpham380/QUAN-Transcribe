@@ -117,10 +117,55 @@ class EngineBusyError(RuntimeError):
         self.retry_after = retry_after
 
 
+class _CircuitBreaker:
+    """Half-open circuit breaker over the model forward.
+
+    Tracks consecutive forward failures (CUDA OOM, transient runtime errors).
+    It never trips on client 400s or normal :class:`EngineBusyError` load
+    shedding. At the threshold it opens for ``cooldown`` seconds; submissions
+    then fail fast. After the cooldown exactly one half-open probe is allowed:
+    success closes the circuit and resets the counter, failure re-opens it.
+    """
+
+    def __init__(self, threshold: int = 5, cooldown: float = 10.0) -> None:
+        self.threshold = max(1, threshold)
+        self.cooldown = max(0.0, cooldown)
+        self.consecutive_failures = 0
+        self.opened_at: float | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def open(self) -> bool:
+        return self.opened_at is not None
+
+    def allow(self) -> bool:
+        """True when a forward may run: closed, or the half-open probe slot."""
+        with self._lock:
+            if self.opened_at is None:
+                return True
+            return time.monotonic() - self.opened_at >= self.cooldown
+
+    def record_failure(self) -> None:
+        with self._lock:
+            self.consecutive_failures += 1
+            if self.consecutive_failures >= self.threshold:
+                self.opened_at = time.monotonic()
+
+    def record_success(self) -> None:
+        with self._lock:
+            self.consecutive_failures = 0
+            self.opened_at = None
+
+    def retry_after(self) -> int:
+        if self.opened_at is None:
+            return 1
+        return max(1, math.ceil(self.cooldown - (time.monotonic() - self.opened_at)))
+
+
 class _Piece:
     """One audio piece waiting for its turn through the model."""
 
-    __slots__ = ("ids", "job", "ordinal", "text", "wav")
+    __slots__ = ("bias_words", "ids", "job", "ordinal", "text", "wav")
 
     def __init__(self, job: _Job, wav: np.ndarray, ordinal: int) -> None:
         self.job = job
@@ -132,6 +177,9 @@ class _Piece:
         #: Per-frame CTC argmax ids for this piece, filled only when the job
         #: asked for word-level timestamps. None otherwise.
         self.ids: list[int] | None = None
+        #: Per-piece OpenAI ``prompt`` bias words, copied from the job context
+        #: at submit time so coalesced pieces keep their own bias set.
+        self.bias_words: frozenset[str] | None = None
 
 
 class _Job:
@@ -339,6 +387,9 @@ class EngineCore:
         length_buckets: tuple[float, ...] | None = None,
         deferred_pool_workers: int = 2,
         deferred_pool_max_inflight: int = 4,
+        adaptive: Any | None = None,
+        circuit_threshold: int = 5,
+        circuit_cooldown: float = 10.0,
         name: str = "quan-asr-server-core",
     ) -> None:
         self._run_batch = run_batch
@@ -387,6 +438,11 @@ class EngineCore:
             else None
         )
         self._deferred_inflight = 0
+        #: EWMA controller for the gather window and subbatch budget; None keeps
+        #: the static configured values.
+        self._adaptive = adaptive
+        #: Half-open circuit breaker over the model forward.
+        self._breaker = _CircuitBreaker(circuit_threshold, circuit_cooldown)
 
         self._cv = threading.Condition()
         self._bulk: deque[_Piece] = deque()
@@ -523,10 +579,21 @@ class EngineCore:
 
         job = _Job(signature=signature, context=context, pieces=len(wavs))
         pieces = [_Piece(job, wav, index) for index, wav in enumerate(wavs)]
+        # Copy the job's bias words onto every piece so a coalesced batch keeps
+        # each piece's own prompt bias.
+        bias = context[5] if isinstance(context, tuple) and len(context) > 5 else None
+        for piece in pieces:
+            piece.bias_words = bias
 
         with self._cv:
             if self._stopping:
                 raise EngineBusyError("the engine is shutting down")
+            if not self._breaker.allow():
+                self.shed += 1
+                raise EngineBusyError(
+                    "engine circuit open after repeated failures",
+                    retry_after=self._breaker.retry_after(),
+                )
             if (
                 self._max_queued_pieces
                 and len(self._bulk) + len(pieces) > self._max_queued_pieces
@@ -577,6 +644,12 @@ class EngineCore:
         with self._cv:
             if self._stopping:
                 raise EngineBusyError("the engine is shutting down")
+            if not self._breaker.allow():
+                self.shed += 1
+                raise EngineBusyError(
+                    "engine circuit open after repeated failures",
+                    retry_after=self._breaker.retry_after(),
+                )
             queued = len(self._interactive) + len(self._realtime) + len(self._replay)
             if self._max_queued_interactive and queued >= self._max_queued_interactive:
                 self.shed += 1
@@ -721,7 +794,7 @@ class EngineCore:
         interactive job arrives — interactive latency is exactly what priority
         exists to protect, so the gather never delays it.
         """
-        deadline = time.monotonic() + self._window_s
+        deadline = time.monotonic() + self._effective_window_s()
         while True:
             if self._interactive or self._realtime or self._replay:
                 return
@@ -978,11 +1051,15 @@ class EngineCore:
         base = sub[0].job.context
         is_tuple5 = isinstance(base, tuple) and len(base) >= 5
         word_ts = is_tuple5 and base[4] is True
+        # Per-piece bias words ride on each piece (set at submit time from the
+        # job's context), so pieces from different prompts that coalesce into
+        # one GPU batch still decode with their own bias set.
+        bias_list = [getattr(piece, "bias_words", None) for piece in sub]
         if is_tuple5:
             # Replace the flag with the sink _run_batch fills (a list when words
-            # were asked for, None otherwise), so _run_batch never sees the bool.
+            # were asked for, None otherwise), and append the bias list.
             sink: list[list[int]] | None = [] if word_ts else None
-            context: Any = (*base[:4], sink)
+            context: Any = (*base[:4], sink, bias_list)
         else:
             sink = None
             context = base
@@ -997,6 +1074,11 @@ class EngineCore:
                 for piece, ids in zip(sub, sink, strict=True):
                     piece.ids = ids
         except BaseException as exc:
+            # A model forward failure (CUDA OOM, transient runtime error) feeds
+            # the circuit breaker; load shedding and client errors do not.
+            if not isinstance(exc, EngineBusyError):
+                self._breaker.record_failure()
+                self._recover_cuda()
             # Fail every job that owned a piece in this sub-batch. A job may
             # straddle sub-batches, but once it has an error the caller has
             # already been unblocked, so later pieces simply complete quietly.
@@ -1009,10 +1091,23 @@ class EngineCore:
         finally:
             self.model_seconds += time.monotonic() - started
 
+        self._breaker.record_success()
         self.batches_run += 1
         self.pieces_run += len(sub)
         self._samples_run += sum(len(wav) for wav in wavs)
         self._batch_sizes.append(len(sub))
+        if self._adaptive is not None:
+            from .adaptive import BatchObservation
+
+            self._adaptive.observe(
+                BatchObservation(
+                    queue_wait_s=max(0.0, started - sub[0].job.enqueued),
+                    batch_latency_s=time.monotonic() - started,
+                    audio_seconds=sum(len(wav) for wav in wavs) / self._sample_rate,
+                    queued_pieces=len(self._bulk),
+                    active_live_steps=len(self._realtime) + len(self._replay),
+                )
+            )
 
         if isinstance(result, _Deferred):
             # The GPU forward is done; the KenLM beam search runs on the worker
@@ -1132,8 +1227,9 @@ class EngineCore:
         uninterruptible pass that blocks live audio for its whole duration.
         """
         budget = self._max_samples
-        if self._subbatch_samples:
-            budget = min(budget, self._subbatch_samples)
+        subbatch = self._effective_subbatch_samples()
+        if subbatch:
+            budget = min(budget, subbatch)
 
         if self._buckets:
             # Fixed length buckets: pad each piece up to its bucket so the
@@ -1191,6 +1287,32 @@ class EngineCore:
     def queued_interactive(self) -> int:
         return len(self._interactive)
 
+    def _recover_cuda(self) -> None:
+        """Safe CUDA cache recovery after a forward failure, on the model thread.
+
+        Guarded so a CPU-only or torch-less environment never raises here: the
+        recovery is best-effort and must not mask the original failure.
+        """
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:  # pragma: no cover - defensive
+            logger.debug("cuda empty_cache recovery skipped", exc_info=True)
+
+    def _effective_window_s(self) -> float:
+        """The gather window the controller currently allows, in seconds."""
+        if self._adaptive is not None:
+            return self._adaptive.effective_window_ms / 1000.0
+        return self._window_s
+
+    def _effective_subbatch_samples(self) -> int:
+        """The fair-share preemption budget the controller currently allows."""
+        if self._adaptive is not None:
+            return self._adaptive.effective_subbatch_samples
+        return self._subbatch_samples
+
     def _retry_after(self) -> int:
         """How long a shed caller should wait, from the backlog and drain rate.
 
@@ -1241,6 +1363,11 @@ class EngineCore:
                 for name, ring in self._stage_ms.items()
             },
             "model_seconds": round(self.model_seconds, 3),
+            "circuit_open": self._breaker.open,
+            "consecutive_failures": self._breaker.consecutive_failures,
+            "adaptive": (
+                self._adaptive.snapshot() if self._adaptive is not None else None
+            ),
         }
 
     def _percentile(self, quantile: float) -> float | None:

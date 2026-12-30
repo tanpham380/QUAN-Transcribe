@@ -21,7 +21,6 @@ endpoint, hard-cut or flush re-decode the whole utterance with full context.
 
 from __future__ import annotations
 
-import copy
 import logging
 import threading
 import time
@@ -33,6 +32,7 @@ from typing import Any
 import numpy as np
 
 from .accel import (
+    CachedGemma4Encoder,
     HybridEncoderCache,
     PinnedStager,
     compile_model,
@@ -52,6 +52,7 @@ from .audio import (
 )
 from .config import Settings
 from .core import BulkSubmission, EngineBusyError, EngineCore, _Deferred, _LiveStep
+from .decoder import FastKenLMDecoder, extract_bias_words
 from .diarize import Diarizer, OnnxDiarizer, SessionDiarizer, from_settings
 from .vad import VAD, StreamVAD, VadConfig
 
@@ -613,6 +614,20 @@ class LiveSession:
             raise EngineNotReady("the model is not loaded")
         if self._cache is not None:
             self._cache.note_step()
+        # Opt-in cache-aware forward: when STREAM_CACHE=hybrid and the loaded
+        # model supports it, run only the new chunk against the session cache.
+        # Any structural mismatch falls back to the windowed forward below.
+        encoder = self._engine._hybrid_encoder
+        if encoder is not None and encoder.supported and self._cache is not None:
+            try:
+                logits, lens = encoder.forward_step(
+                    window, self._cache, self.left_chunks
+                )
+                return _window_texts(
+                    logits, lens, 0, self.chunk_frames, asr.decode_units
+                )
+            except Exception:  # pragma: no cover - parity gate decides
+                logger.debug("hybrid step fell back to windowed", exc_info=True)
         logits, lens = asr._forward([window], True, self.left_chunks)
         return _window_texts(logits, lens, 0, self.chunk_frames, asr.decode_units)
 
@@ -969,6 +984,13 @@ class TranscriptionEngine:
         #: Lead-in samples for the adaptive encoder lead-in, derived once from
         #: the checkpoint's own config.json (chunk_frames / frame_rate).
         self._lead_in: int | None = None
+        #: App-owned fast KenLM decoders, one per shared base decoder instance.
+        self._fast_decoders: dict[int, FastKenLMDecoder] = {}
+        #: Cache-aware gemma4 encoder, built once when STREAM_CACHE=hybrid and
+        #: the loaded model supports it; None keeps the windowed forward.
+        self._hybrid_encoder: CachedGemma4Encoder | None = None
+        #: Per-live-session hybrid cache state, keyed by session id.
+        self._hybrid_caches: dict[int, HybridEncoderCache] = {}
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -1087,6 +1109,10 @@ class TranscriptionEngine:
         if model is not None:
             asr.model, compiled = compile_model(model, self.settings.torch_compile)
             self._compile_fallback = self.settings.torch_compile and not compiled
+            # Opt-in cache-aware live forward. Built once; unsupported models
+            # (fakes, non-gemma4) keep supported=False and stay windowed.
+            if hybrid_cache_enabled(self.settings.stream_cache):
+                self._hybrid_encoder = CachedGemma4Encoder(model)
         self._ensure_core()
         logger.info(
             "model ready in %.1fs on %s (profile=%s)",
@@ -1123,6 +1149,16 @@ class TranscriptionEngine:
 
     def _start_core(self) -> None:
         """Bring up the model thread with the configured scheduling knobs."""
+        from .adaptive import AdaptiveBatchController
+
+        adaptive = AdaptiveBatchController(
+            window_ms=self.settings.microbatch_max_wait_ms,
+            microbatch_max_wait_ms=self.settings.microbatch_max_wait_ms,
+            subbatch_seconds=self.settings.subbatch_seconds,
+            sample_rate=SAMPLE_RATE,
+            window_pinned=False,
+            subbatch_pinned=self.settings.subbatch_seconds > 0.0,
+        )
         self._core = EngineCore(
             self._run_batch,
             sample_rate=SAMPLE_RATE,
@@ -1139,6 +1175,7 @@ class TranscriptionEngine:
             length_buckets=self.settings.length_buckets,
             deferred_pool_workers=self.settings.deferred_pool_workers,
             deferred_pool_max_inflight=self.settings.deferred_pool_max_inflight,
+            adaptive=adaptive,
         )
         self._core.start()
         logger.info(
@@ -1280,7 +1317,16 @@ class TranscriptionEngine:
         decoder = getattr(asr, "lm_decoder", None) if asr is not None else None
         if decoder is None and use_lm:
             raise EngineNotReady("the model loaded without a KenLM decoder")
-        return decoder
+        if decoder is None:
+            return None
+        # Wrap the shared KenLM decoder in the app-owned fast decoder once per
+        # base instance, so blank-skipping and per-call bias/alpha apply without
+        # mutating quan_transcribe's decoder.
+        cached = self._fast_decoders.get(id(decoder))
+        if cached is None or cached.base is not decoder:
+            cached = FastKenLMDecoder(decoder)
+            self._fast_decoders[id(decoder)] = cached
+        return cached
 
     def _submit(self, call):
         """Run ``call`` on the model thread, or inline if the core is absent.
@@ -1313,6 +1359,10 @@ class TranscriptionEngine:
             raise EngineNotReady("the model is not loaded")
         streaming, left_chunks, decoder, beam_width = context[:4]
         sink = context[4] if len(context) > 4 else None
+        # Per-piece bias words (from each piece's OpenAI ``prompt``), aligned
+        # with ``wavs``. Pieces with different prompts still share one GPU
+        # forward batch; only their CPU decode closure differs.
+        bias_list = context[5] if len(context) > 5 else None
 
         if decoder is None:
             if sink is None:
@@ -1347,12 +1397,16 @@ class TranscriptionEngine:
             if _is_phantom(lp, peak_rms):
                 # Near-silent background noise: drop the hallucinated word.
                 return ""
-            beam_text = asr.decode_units(decoder.decode(lp, beam_width=beam_width))
+            bias = bias_list[index] if bias_list is not None else None
+            beam_text = asr.decode_units(
+                decoder.decode(lp, beam_width=beam_width, bias_words=bias)
+            )
             # Confidence-gated LM: when beam search drops the opening word the
-            # greedy CTC read with high acoustic confidence, fall back to greedy
-            # for this piece. The gate compares the opening word's own CTC
-            # confidence against the piece's mean, so no threshold is hardcoded
-            # and no shared decoder state is mutated (thread-safe on the pool).
+            # greedy CTC read with high acoustic confidence, re-decode with an
+            # attenuated alpha. The gate compares the opening word's own CTC
+            # confidence against the piece's non-blank mean, so no threshold is
+            # hardcoded. alpha/beta and the bias words are per-call arguments,
+            # so the shared decoder is never mutated and pool threads never race.
             # A piece with no vocab axis (test doubles) or no frames carries no
             # acoustic confidence to read, so the beam result stands.
             if lp.ndim != 2 or lp.shape[0] == 0:
@@ -1372,13 +1426,16 @@ class TranscriptionEngine:
             ) or (len(g_words) == 1 and not b_words)
             lead_conf = _leading_word_confidence(argmax, lp)
             if bos_deleted and lead_conf >= max(0.70, non_blank_mean * 0.85):
-                # Thread-safe attenuated-alpha retry: a shallow copy shares the
-                # immutable C++ LM state (lm, pieces, unigrams, prefixes), so
-                # concurrent pool threads never race and quan_transcribe/lm.py
-                # stays untouched.
-                proxy = copy.copy(decoder)
-                proxy.alpha = decoder.alpha * 0.4
-                proxy_text = asr.decode_units(proxy.decode(lp, beam_width=beam_width))
+                # VieGem-calibrated BOS protection: halve the LM weight, capped
+                # at 0.2, in one thread-safe per-call decode. The immutable C++
+                # LM state is shared, quan_transcribe/lm.py stays untouched.
+                base_alpha = decoder.base.alpha
+                retry_alpha = min(base_alpha * 0.5, 0.2)
+                proxy_text = asr.decode_units(
+                    decoder.decode(
+                        lp, beam_width=beam_width, alpha=retry_alpha, bias_words=bias
+                    )
+                )
                 p_words = proxy_text.split()
                 still_deleted = (
                     len(g_words) >= 2 and bool(p_words) and p_words[0] == g_words[1]
@@ -1561,6 +1618,7 @@ class TranscriptionEngine:
         diarize: bool | None = None,
         word_ts: bool = False,
         vad_override: VadConfig | None = None,
+        prompt: str | None = None,
     ) -> tuple[BulkSubmission, list[tuple[int, int]]]:
         """Cut ``wav`` into pieces and enqueue them, without blocking.
 
@@ -1569,7 +1627,9 @@ class TranscriptionEngine:
         needs to build timestamped segments. ``word_ts`` asks for per-piece
         frame argmax ids so ``finish_transcribe`` can map units to words.
         ``vad_override`` applies one request's negotiated ``chunking_strategy``
-        to this request's VAD only.
+        to this request's VAD only. ``prompt`` is the OpenAI context field,
+        turned into per-piece bias words for the CTC beam (it never enters the
+        decode signature, so pieces with different prompts still coalesce).
         """
         self.load()
         # Quiet / low-gain recordings get a capped loudness boost before VAD and
@@ -1607,7 +1667,14 @@ class TranscriptionEngine:
             beam_width,
             bool(word_ts),
         )
-        context = (bool(streaming), left_chunks, decoder, beam_width, bool(word_ts))
+        context = (
+            bool(streaming),
+            left_chunks,
+            decoder,
+            beam_width,
+            bool(word_ts),
+            extract_bias_words(prompt),
+        )
         submission = core.submit_bulk_job(pieces, signature, context)
         return submission, offsets
 
@@ -1673,7 +1740,7 @@ class TranscriptionEngine:
             base = (start - lead) / SAMPLE_RATE
             piece_start_s = start / SAMPLE_RATE
             piece_end_s = end / SAMPLE_RATE
-            segment.words = [
+            words = [
                 Word(
                     w.text,
                     max(piece_start_s, min(piece_end_s, w.start + base)),
@@ -1684,6 +1751,17 @@ class TranscriptionEngine:
                 )
                 for w in word_timestamps(piece_ids, decode_units)
             ]
+            # Causal-delay compensation: a CTC spike lags the true onset by one
+            # frame. Pull each word's start back one frame when that stays
+            # strictly inside the piece and does not overlap the previous word
+            # (prev.end <= cur.start), so spans never cross or go negative.
+            prev_end = piece_start_s
+            for w in words:
+                shifted = w.start - FRAME_SECONDS
+                if shifted >= piece_start_s and shifted >= prev_end and shifted < w.end:
+                    w.start = shifted
+                prev_end = max(prev_end, w.end)
+            segment.words = words
 
     def transcribe(
         self,
@@ -1697,6 +1775,7 @@ class TranscriptionEngine:
         diarize: bool | None = None,
         word_ts: bool = False,
         vad_override: VadConfig | None = None,
+        prompt: str | None = None,
     ) -> list[Segment]:
         """Transcribe a full waveform and return timestamped segments.
 
@@ -1714,6 +1793,7 @@ class TranscriptionEngine:
             beam_width=beam_width,
             word_ts=word_ts,
             vad_override=vad_override,
+            prompt=prompt,
         )
         return self.finish_transcribe(submission, wav, offsets, diarize=diarize)
 

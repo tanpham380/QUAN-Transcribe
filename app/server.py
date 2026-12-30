@@ -708,6 +708,7 @@ async def transcribe(
                 streaming=False,
                 word_ts=params.wants_words,
                 vad_override=_vad_override(params),
+                prompt=params.prompt,
             )
         except EngineBusyError as exc:
             # The decode queue is full. Refusing fast is the point of

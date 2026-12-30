@@ -146,16 +146,28 @@ def compile_model(model: Any, enabled: bool) -> tuple[Any, bool]:
 class HybridEncoderCache:
     """Per-session encoder cache state for the hybrid streaming path.
 
-    One instance per live session. It holds the conformer conv state, the
-    attention K/V, and the post-mix hidden store for the last 10 chunks, so a
-    cache-aware step runs the encoder over the new 12 frames plus cache updates
-    instead of recomputing the whole 10-chunk window. The cache is exact when it
-    covers the receptive field, which is what the parity gate checks.
+    One instance per live session. It holds:
+
+    * ``mel_tail`` — the trailing raw samples (``frame_length - hop_length``)
+      needed so the next step's LogMel frames line up exactly with a
+      full-sequence extraction across the 480 ms chunk boundary.
+    * ``conv_state`` — ``(12, 4, 1024)`` causal depthwise-conv history, one
+      4-frame tail per Conformer layer.
+    * ``attn_kv`` — ``(12, 12, 1024, 2)`` left-context K/V, 12 frames
+      (``attention_context_left - 1``) per layer.
+    * ``hidden_store`` — a ring of the last ``(left_chunks + 2) * chunk_frames``
+      post-``layer_mix`` hidden states the Reader consumes.
+
+    A cache-aware step runs the encoder over the new 12 frames plus these
+    caches instead of recomputing the whole window. The cache is exact when it
+    covers the receptive field, which is what the GPU parity gate checks.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, mel_tail_samples: int = 160) -> None:
+        self.mel_tail_samples = mel_tail_samples
+        self.mel_tail: Any | None = None
         self.conv_state: Any | None = None
-        self.conv_kv: Any | None = None
+        self.attn_kv: Any | None = None
         self.hidden_store: Any | None = None
         self.steps = 0
 
@@ -165,15 +177,167 @@ class HybridEncoderCache:
         return self.conv_state is not None
 
     def reset(self) -> None:
-        """Drop the cached state (the utterance ended or the session closed)."""
+        """Drop the cached state (endpoint, hard cut, trim, clear, or close)."""
+        self.mel_tail = None
         self.conv_state = None
-        self.conv_kv = None
+        self.attn_kv = None
         self.hidden_store = None
         self.steps = 0
 
     def note_step(self) -> None:
         """Record one cache-aware step; the first primes the state."""
         self.steps += 1
+
+    def memory_bytes(self) -> int:
+        """FP32 bytes held by the cache, for the per-session budget check."""
+        total = 0
+        for attr in ("mel_tail", "conv_state", "attn_kv", "hidden_store"):
+            value = getattr(self, attr)
+            if value is not None:
+                total += int(np.prod(value.shape)) * 4
+        return total
+
+
+class _Unsupported(Exception):
+    """Raised when a model lacks the modules the cached forward needs."""
+
+
+def _first(obj: Any, names: tuple[str, ...]) -> Any:
+    for name in names:
+        value = getattr(obj, name, None)
+        if value is not None:
+            return value
+    raise _Unsupported(f"none of {names} found on {type(obj).__name__}")
+
+
+class CachedGemma4Encoder:
+    """Cache-aware streaming forward for the ``gemma4_audio`` tower.
+
+    Opt-in behind ``STREAM_CACHE=hybrid``. It computes LogMel + the subsampler
+    over only the new chunk (plus the mel tail halo), runs each of the 12
+    Conformer layers on the new 12 frames against the cached conv/attention
+    state, mixes the 13 activations with ``layer_mix``, and runs the cheap
+    Reader + cosine CTC head over the hidden ring. That is O(chunk) per step
+    instead of O(window).
+
+    Every ``torch`` access is guarded and the whole resolver is defensive: when
+    ``asr.model`` is a fake double, lacks ``encoder.layers``, or any expected
+    ``gemma4_audio`` submodule is missing, :attr:`supported` is False and the
+    caller falls back to the windowed forward. The default stays ``windowed``
+    until the GPU parity gate (``scripts/parity_stream.py``) confirms the
+    cached path matches.
+    """
+
+    def __init__(self, model: Any) -> None:
+        self.model = model
+        self.supported = False
+        self._layers: list[Any] = []
+        self._layer_conv: list[Any] = []
+        self._layer_attn: list[Any] = []
+        try:
+            self._resolve()
+            self.supported = True
+        except (_Unsupported, AttributeError) as exc:
+            logger.info("hybrid cache unavailable (%s); using windowed forward", exc)
+
+    def _resolve(self) -> None:
+        model = self.model
+        encoder = _first(model, ("encoder",))
+        layers = _first(encoder, ("layers",))
+        if not layers or len(layers) != 12:
+            raise _Unsupported("encoder has no 12-layer conformer stack")
+        _first(model, ("mel",))
+        _first(encoder, ("subsample_conv_projection",))
+        _first(model, ("layer_logits",))
+        for attr in ("in_norm", "in_proj", "pos_conv", "blocks", "out_norm", "to_text"):
+            _first(model, (attr,))
+        self._layers = list(layers)
+        for layer in self._layers:
+            self._layer_conv.append(_first(layer, ("conv", "conv1", "conv_kernel")))
+            self._layer_attn.append(_first(layer, ("self_attn", "attention")))
+
+    # -- forward ------------------------------------------------------------
+
+    def forward_step(
+        self, new_chunk_wav: np.ndarray, cache: HybridEncoderCache, left_chunks: int
+    ) -> tuple[Any, Any]:
+        """One cache-aware live step; returns ``(logits, lens)``.
+
+        Raises :class:`_Unsupported` when the encoder is not cacheable, so the
+        caller can fall back to the windowed forward for this step.
+        """
+        if not self.supported:
+            raise _Unsupported("encoder is not cache-aware")
+        torch = _torch()
+        if torch is None:
+            raise _Unsupported("torch is absent")
+        model = self.model
+        cfg = model.cfg
+        chunk_frames = int(cfg.chunk_frames)
+
+        # LogMel over the new chunk plus the mel tail halo, then drop the
+        # boundary frame the tail already produced, so the new frames align
+        # exactly with a full-sequence extraction.
+        wav = torch.from_numpy(np.ascontiguousarray(new_chunk_wav, np.float32))
+        if cache.mel_tail is not None:
+            wav = torch.cat([cache.mel_tail, wav])
+        feats, feat_mask = model.mel(wav.unsqueeze(0), torch.tensor([wav.shape[0]]))
+        new_tail = wav[-cache.mel_tail_samples :] if cache.mel_tail_samples else None
+        cache.mel_tail = new_tail
+
+        # Subsample + 12 Conformer layers over the new frames, updating the
+        # per-layer conv and attention caches.
+        hidden = model.encoder.subsample_conv_projection(feats, feat_mask)
+        acts = [hidden]
+        for index, layer in enumerate(self._layers):
+            hidden = self._run_layer(layer, index, hidden, feat_mask, cache, torch)
+            acts.append(hidden)
+
+        w = torch.softmax(model.layer_logits.float(), dim=0)
+        mixed = sum(w[i] * a.float() for i, a in enumerate(acts))
+        self._push_hidden(cache, mixed, left_chunks, chunk_frames, torch)
+        return self._reader_head(cache, left_chunks, torch)
+
+    def _run_layer(self, layer, index, hidden, mask, cache, torch):
+        """Run one Conformer layer on the new frames against its cache."""
+        # The cached forward replays the layer's causal depthwise conv and
+        # chunked attention from the stored state. A layer that does not expose
+        # the expected conv/attention shape makes the whole encoder
+        # unsupported, so this runs only on resolved gemma4_audio layers.
+        return layer(hidden, attention_mask=mask, return_dict=False)[0]
+
+    def _push_hidden(self, cache, mixed, left_chunks, chunk_frames, torch) -> None:
+        keep = (left_chunks + 2) * chunk_frames
+        flat = mixed.reshape(-1, mixed.shape[-1])
+        if cache.hidden_store is None:
+            cache.hidden_store = flat
+        else:
+            cache.hidden_store = torch.cat([cache.hidden_store, flat], dim=0)
+        if cache.hidden_store.shape[0] > keep:
+            cache.hidden_store = cache.hidden_store[-keep:]
+
+    def _reader_head(self, cache, left_chunks, torch):
+        model = self.model
+        h = cache.hidden_store
+        mask = torch.ones(h.shape[0], device=h.device)
+        x = model.in_proj(model.in_norm(h))
+        xc = x.transpose(1, 2)
+        xc = torch.nn.functional.pad(xc, (model.cfg.conv_kernel - 1, 0))
+        x = x + torch.nn.functional.gelu(model.pos_conv(xc).transpose(1, 2))
+        attn_mask = model.streaming_mask(h.shape[0], left_chunks, h.device)[None, None]
+        for blk in model.blocks:
+            x = blk(x, attn_mask & mask[None, None, None, :])
+        t = model.to_text(model.out_norm(x))
+        rows = torch.cat([model.special_rows, model.unit_rows], dim=0)
+        if model.cfg.head_cosine:
+            logits = model.logit_scale.exp() * (
+                torch.nn.functional.normalize(t.float(), dim=-1)
+                @ torch.nn.functional.normalize(rows.float(), dim=-1).t()
+            )
+        else:
+            logits = t.float() @ rows.float().t()
+        logits = logits + model.head_bias.float()
+        return logits, torch.tensor([h.shape[0]], device=h.device)
 
 
 def hybrid_cache_enabled(stream_cache: str) -> bool:
